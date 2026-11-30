@@ -94,6 +94,7 @@ from .diagnostics_dialog import DiagnosticsDialog
 from .first_run_dialog import FirstRunDialog
 from .community_profiles_dialog import CommunityProfilesDialog
 from .key_combinations_dialog import KeyCombinationsEditor
+from .macro_builder_dialog import MacroBuilderDialog
 from .firmware_dialog import FirmwareDialog
 from .firmware_updater import (
     FirmwareUpdater,
@@ -936,6 +937,10 @@ class MainWindow(QMainWindow):
         self._browse_button.setVisible(False)
         self._browse_button.clicked.connect(self._browse_application)
         short_layout.addWidget(self._browse_button)
+        self._macro_builder_button = QPushButton("Macro Builder…")
+        self._macro_builder_button.setVisible(False)
+        self._macro_builder_button.clicked.connect(lambda: self._open_macro_builder(False))
+        short_layout.addWidget(self._macro_builder_button)
         self._choose_icon_button = QPushButton("Choose icon…")
         self._choose_icon_button.clicked.connect(self._choose_custom_icon)
         short_layout.addWidget(self._choose_icon_button)
@@ -990,6 +995,10 @@ class MainWindow(QMainWindow):
         self._long_browse_button.setVisible(False)
         self._long_browse_button.clicked.connect(self._browse_long_application)
         long_layout.addWidget(self._long_browse_button)
+        self._long_macro_builder_button = QPushButton("Macro Builder…")
+        self._long_macro_builder_button.setVisible(False)
+        self._long_macro_builder_button.clicked.connect(lambda: self._open_macro_builder(True))
+        long_layout.addWidget(self._long_macro_builder_button)
         self._test_long_action_button = QPushButton("Test long action")
         self._test_long_action_button.clicked.connect(self._test_long_action)
         long_layout.addWidget(self._test_long_action_button)
@@ -2178,6 +2187,8 @@ class MainWindow(QMainWindow):
             self._selection is not None and action_type not in {"none", "system"}
         )
         self._browse_button.setVisible(action_type == "launch")
+        self._macro_builder_button.setVisible(action_type == "shortcut")
+        self._macro_builder_button.setEnabled(self._selection is not None)
         self._update_presets(action_type)
 
     def _update_long_value_hint(self) -> None:
@@ -2206,6 +2217,8 @@ class MainWindow(QMainWindow):
             self._selection is not None and action_type not in {"none", "system"}
         )
         self._long_browse_button.setVisible(action_type == "launch")
+        self._long_macro_builder_button.setVisible(action_type == "shortcut")
+        self._long_macro_builder_button.setEnabled(self._selection is not None)
         self._update_long_presets(action_type)
 
     def _update_presets(self, action_type: str) -> None:
@@ -2844,6 +2857,13 @@ $result | ConvertTo-Json -Compress
             for entry in entries
             if isinstance(entry, dict) and entry.get("shortcut") and entry.get("source")
         }
+
+    def _open_macro_builder(self, is_long: bool) -> None:
+        edit = self._long_value_edit if is_long else self._value_edit
+        dialog = MacroBuilderDialog(edit.text(), self)
+        if dialog.exec():
+            edit.setText(dialog.sequence_value())
+            self._schedule_action_save()
 
     def _browse_application(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

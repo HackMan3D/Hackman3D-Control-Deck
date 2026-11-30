@@ -254,15 +254,18 @@ class ActionRunner(QObject):
         return Controller()
 
     def _shortcut(self, value: str) -> None:
+        import time
         from pynput.keyboard import Key
 
         aliases = {
             "CTRL": Key.ctrl,
             "CONTROL": Key.ctrl,
             "ALT": Key.alt,
+            "OPTION": Key.alt,
             "SHIFT": Key.shift,
             "WIN": Key.cmd,
             "CMD": Key.cmd,
+            "COMMAND": Key.cmd,
             "ENTER": Key.enter,
             "RETURN": Key.enter,
             "ESC": Key.esc,
@@ -275,23 +278,47 @@ class ActionRunner(QObject):
             "DOWN": Key.down,
             "LEFT": Key.left,
             "RIGHT": Key.right,
+            "COMMA": ",",
         }
         for number in range(1, 13):
             aliases[f"F{number}"] = getattr(Key, f"f{number}")
 
-        keys = []
-        for token in (part.strip() for part in value.split("+")):
-            if not token:
-                continue
-            keys.append(aliases.get(token.upper(), token.lower()))
-        if not keys:
+        steps = [step.strip() for step in value.split(",") if step.strip()]
+        if not steps:
             return
 
         controller = self._keyboard_controller()
-        for key in keys:
-            controller.press(key)
-        for key in reversed(keys):
-            controller.release(key)
+        for index, step in enumerate(steps):
+            upper_step = step.upper()
+            if upper_step.startswith(("DELAY:", "WAIT:", "SLEEP:")):
+                raw_delay = step.split(":", 1)[1].strip().lower()
+                if raw_delay.endswith("ms"):
+                    seconds = float(raw_delay[:-2].strip()) / 1000.0
+                elif raw_delay.endswith("s"):
+                    seconds = float(raw_delay[:-1].strip())
+                else:
+                    seconds = float(raw_delay) / 1000.0
+                time.sleep(max(0.0, seconds))
+                continue
+
+            keys = []
+            for token in (part.strip() for part in step.split("+")):
+                if not token:
+                    continue
+                keys.append(aliases.get(token.upper(), token.lower()))
+            if not keys:
+                continue
+
+            for key in keys:
+                controller.press(key)
+            time.sleep(0.02)
+            for key in reversed(keys):
+                controller.release(key)
+
+            if index < len(steps) - 1:
+                next_upper = steps[index + 1].upper()
+                if not next_upper.startswith(("DELAY:", "WAIT:", "SLEEP:")):
+                    time.sleep(0.05)
 
     def _text(self, value: str) -> None:
         self._keyboard_controller().type(value)
