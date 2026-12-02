@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "latest_version": "1.6.6",
+  "latest_version": "1.6.8",
   "downloads": {
     "macos": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/latest",
     "windows": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/latest",
@@ -9,23 +9,23 @@
   },
   "installers": {
     "macos": {
-      "url": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/download/v1.6.6/HackMan3D-Control-Deck-macOS-1.6.6.dmg",
-      "sha256": "2d3c8ad2171b631c2d5d64957844d3ca76a85113f789298cbda6afc56f063543"
+      "url": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/download/v1.6.8/HackMan3D-Control-Deck-macOS-1.6.8.dmg",
+      "sha256": "8b7d49f7a4bc1d5c6840daad720aa9ed01a07201afca7a9b68714f2127d54f44"
     },
     "windows": {
-      "url": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/download/v1.6.6/HackMan3D-Control-Deck-Windows-1.6.6-Setup.exe",
-      "sha256": "e7827c581f7f5cac60235df208b268f3ead76263f42635af6204e04dd2ec2a54"
+      "url": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/download/v1.6.8/HackMan3D-Control-Deck-Windows-1.6.8-Setup.exe",
+      "sha256": "c8029ebec7f3f998e7df315b18ddda1e3c77f603f8b6f3209dfcf36cf75ed5e3"
     },
     "linux_x86_64": {
-      "url": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/download/v1.6.6/HackMan3D-Control-Deck-Linux-x86_64-1.6.6-r7.AppImage",
-      "sha256": "ad9df5de107c2d3e8100bbd06f4da71dad9e6f97acb2566d8f0717e81bca958d"
+      "url": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/download/v1.6.8/HackMan3D-Control-Deck-Linux-x86_64-1.6.8-r7.AppImage",
+      "sha256": "72fb754999c9f135b456ff568f9045717d9e8ded17b96276ba0004fe1078795b"
     },
     "linux_aarch64": {
-      "url": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/download/v1.6.6/HackMan3D-Control-Deck-Linux-aarch64-1.6.6-r7.AppImage",
-      "sha256": "4b968489aef3c6747c0ce8735c90afaa076c9e4e8794f32afcca36c01afa2c4d"
+      "url": "https://github.com/HackMan3D/Hackman3D-Control-Deck/releases/download/v1.6.8/HackMan3D-Control-Deck-Linux-aarch64-1.6.8-r7.AppImage",
+      "sha256": "356a7051120cdd8cd367de190e07cadd46b5884f6d20005d9698da4f04f1215f"
     }
   },
-  "release_notes": "Adds actions triggered by simultaneous combinations of two or three physical keys, with a complete editor for shortcuts, system commands, text, websites and installed applications.",
+  "release_notes": "New illustrated firmware manager with beta badges for Plus, Pro and Knob Deck. Adds the Knob Deck carousel, tabs for multiple connected Decks, and improved theme sync and fader feedback on HCD Pro.",
   "anonymous_usage": {
     "endpoint": "https://hackman3d-control-deck-usage.hackman3d-control-deck.workers.dev/v1/usage"
   },
