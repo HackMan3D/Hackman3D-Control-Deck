@@ -154,20 +154,26 @@ class _ReleaseFeedWorker(QThread):
 
     def run(self) -> None:
         separator = "&" if "?" in self._url else "?"
-        request_url = f"{self._url}{separator}t={int(time.time())}"
-        request = urllib.request.Request(
-            request_url,
-            headers={
-                "User-Agent": "HackMan3D-Control-Deck",
-                "Cache-Control": "no-cache",
-            },
-        )
-        try:
-            # Frozen macOS and Windows builds do not always inherit a usable
-            # system CA path. Certifi is bundled with the application so the
-            # release feed keeps normal HTTPS certificate verification.
-            context = ssl.create_default_context(cafile=certifi.where())
-            with urllib.request.urlopen(request, timeout=8, context=context) as response:
-                self.received.emit(response.read(256 * 1024))
-        except (OSError, urllib.error.URLError) as error:
-            self.request_failed.emit(str(error))
+        # Frozen macOS and Windows builds do not always inherit a usable
+        # system CA path. Certifi is bundled with the application so the
+        # release feed keeps normal HTTPS certificate verification.
+        context = ssl.create_default_context(cafile=certifi.where())
+        last_error: OSError | urllib.error.URLError | None = None
+        for attempt in range(2):
+            request_url = f"{self._url}{separator}t={int(time.time() * 1000) + attempt}"
+            request = urllib.request.Request(
+                request_url,
+                headers={
+                    "User-Agent": "HackMan3D-Control-Deck",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=8, context=context) as response:
+                    self.received.emit(response.read(256 * 1024))
+                return
+            except (OSError, urllib.error.URLError) as error:
+                last_error = error
+                if attempt == 0:
+                    self.msleep(350)
+        self.request_failed.emit(str(last_error or "Update service unavailable"))

@@ -22,6 +22,13 @@ unsigned long lastHeartbeatAt = 0;
 bool appConnected = false;
 uint8_t pressedKeyCount = 0;
 uint8_t feedbackLedDuty = 255;
+uint8_t lastSliderPercentage[2] = {};
+bool sliderPercentageValid[2] = {};
+uint8_t pendingSliderPulses = 0;
+bool sliderPulseOn = false;
+unsigned long sliderPulsePhaseStartedAt = 0;
+unsigned long sliderPulseOnMs = HcdConfig::SLIDER_LED_SLOW_ON_MS;
+unsigned long sliderPulseOffMs = HcdConfig::SLIDER_LED_SLOW_OFF_MS;
 std::unique_ptr<uint8_t[]> iconUpload;
 uint8_t iconUploadKey = 0;
 size_t iconUploadExpected = 0;
@@ -38,6 +45,106 @@ struct PendingKeyEvent {
 
 QueueHandle_t keyEventQueue = nullptr;
 
+void writeFeedbackLed() {
+  const bool active = appConnected && (pressedKeyCount > 0 || sliderPulseOn);
+  ledcWrite(HcdConfig::FEEDBACK_LED_GATE_PIN, active ? feedbackLedDuty : 0);
+}
+
+void clearSliderFeedback(bool clearReferences = true) {
+  pendingSliderPulses = 0;
+  sliderPulseOn = false;
+  sliderPulsePhaseStartedAt = millis();
+  if (clearReferences) {
+    sliderPercentageValid[0] = false;
+    sliderPercentageValid[1] = false;
+  }
+  writeFeedbackLed();
+}
+
+uint8_t sliderPercentage(uint16_t value) {
+  const uint32_t normalized = min(value, static_cast<uint16_t>(1023));
+  return static_cast<uint8_t>((normalized * 100UL + 511UL) / 1023UL);
+}
+
+void syncSliderReference(uint8_t sliderId, uint16_t value) {
+  if (sliderId == 0 || sliderId > 2) {
+    return;
+  }
+  lastSliderPercentage[sliderId - 1] = sliderPercentage(value);
+  sliderPercentageValid[sliderId - 1] = true;
+}
+
+void queueSliderFeedback(uint8_t sliderId, uint16_t value) {
+  if (!appConnected || sliderId == 0 || sliderId > 2) {
+    return;
+  }
+  const uint8_t index = sliderId - 1;
+  const uint8_t percentage = sliderPercentage(value);
+  if (!sliderPercentageValid[index]) {
+    lastSliderPercentage[index] = percentage;
+    sliderPercentageValid[index] = true;
+    return;
+  }
+  const uint8_t delta = static_cast<uint8_t>(abs(
+      static_cast<int>(percentage) -
+      static_cast<int>(lastSliderPercentage[index])));
+  lastSliderPercentage[index] = percentage;
+  if (delta == 0) {
+    return;
+  }
+
+  if (delta >= 4) {
+    sliderPulseOnMs = HcdConfig::SLIDER_LED_FAST_ON_MS;
+    sliderPulseOffMs = HcdConfig::SLIDER_LED_FAST_OFF_MS;
+  } else if (delta >= 2) {
+    sliderPulseOnMs = HcdConfig::SLIDER_LED_MEDIUM_ON_MS;
+    sliderPulseOffMs = HcdConfig::SLIDER_LED_MEDIUM_OFF_MS;
+  } else {
+    sliderPulseOnMs = HcdConfig::SLIDER_LED_SLOW_ON_MS;
+    sliderPulseOffMs = HcdConfig::SLIDER_LED_SLOW_OFF_MS;
+  }
+  pendingSliderPulses = min(
+      static_cast<uint8_t>(HcdConfig::SLIDER_LED_MAX_PENDING_PULSES),
+      static_cast<uint8_t>(pendingSliderPulses + min(
+          delta,
+          static_cast<uint8_t>(HcdConfig::SLIDER_LED_MAX_PENDING_PULSES))));
+  if (!sliderPulseOn && pendingSliderPulses > 0) {
+    --pendingSliderPulses;
+    sliderPulseOn = true;
+    sliderPulsePhaseStartedAt = millis();
+    writeFeedbackLed();
+  }
+}
+
+void updateSliderFeedback() {
+  if (!appConnected) {
+    return;
+  }
+  // A key press has priority and keeps the action bar steadily lit. The pulse
+  // train resumes afterwards without fighting the held-key state.
+  if (pressedKeyCount > 0) {
+    writeFeedbackLed();
+    return;
+  }
+  const unsigned long now = millis();
+  if (sliderPulseOn) {
+    if (now - sliderPulsePhaseStartedAt >= sliderPulseOnMs) {
+      sliderPulseOn = false;
+      sliderPulsePhaseStartedAt = now;
+      writeFeedbackLed();
+    }
+    return;
+  }
+  if (
+      pendingSliderPulses > 0 &&
+      now - sliderPulsePhaseStartedAt >= sliderPulseOffMs) {
+    --pendingSliderPulses;
+    sliderPulseOn = true;
+    sliderPulsePhaseStartedAt = now;
+    writeFeedbackLed();
+  }
+}
+
 void dispatchKeyEvent(const PendingKeyEvent& event) {
   if (!appConnected || event.keyId == 0 || event.keyId > HcdConfig::KEY_COUNT) {
     return;
@@ -48,9 +155,7 @@ void dispatchKeyEvent(const PendingKeyEvent& event) {
   } else if (pressedKeyCount > 0) {
     --pressedKeyCount;
   }
-  ledcWrite(
-      HcdConfig::FEEDBACK_LED_GATE_PIN,
-      pressedKeyCount > 0 ? feedbackLedDuty : 0);
+  writeFeedbackLed();
   HcdUsb::sendLine(
       "HCD_KEY|" + String(event.keyId) + (event.pressed ? "|DOWN" : "|UP"));
 }
@@ -71,7 +176,9 @@ void updateAppearance(const String& line) {
     return;
   }
   const uint8_t iconSize = constrain(
-      line.substring(sizeof(prefix) - 1, sizeSeparator).toInt(), 0, 3);
+      line.substring(sizeof(prefix) - 1, sizeSeparator).toInt(), 0, 2);
+  const bool showLabels = constrain(
+      line.substring(sizeSeparator + 1, labelSeparator).toInt(), 0, 1) != 0;
   const int faderSeparator = line.indexOf('|', labelSeparator + 1);
   const uint8_t theme = constrain(
       line.substring(
@@ -91,7 +198,7 @@ void updateAppearance(const String& line) {
   // The desktop app is the source of truth and sends these settings after
   // every connection. Avoid writing flash here: cache suspension during NVS
   // writes can starve the ESP32-S3 RGB DMA and visibly shift the screen.
-  HcdDisplay::setAppearance(iconSize, false, theme, secondFader, sliderMode);
+  HcdDisplay::setAppearance(iconSize, showLabels, theme, secondFader, sliderMode);
 }
 
 void updateColors(const String& line) {
@@ -153,7 +260,7 @@ void setAppConnected(bool connected) {
   appConnected = connected;
   if (!connected) {
     pressedKeyCount = 0;
-    ledcWrite(HcdConfig::FEEDBACK_LED_GATE_PIN, 0);
+    clearSliderFeedback();
     if (displaySyncActive) {
       displaySyncActive = false;
       HcdDisplay::finishDisplaySync();
@@ -257,7 +364,9 @@ void finishIconUpload(const String& line) {
     return;
   }
   const bool complete = iconUpload && iconUploadReceived == iconUploadExpected;
-  if (complete) {
+  const bool staged = complete && HcdFlashCache::stageIcon(
+      keyId, iconUpload.get(), iconUploadExpected, iconUploadSignature);
+  if (staged) {
     HcdDisplay::setKeyIcon(keyId, iconUpload.get(), iconUploadExpected);
     char acknowledgement[48];
     snprintf(
@@ -284,6 +393,7 @@ void clearIcon(const String& line) {
     return;
   }
   HcdDisplay::setKeyIcon(keyId, nullptr, 0);
+  HcdFlashCache::stageIconRemoval(keyId);
 }
 
 void sendStorageInfo(Print& reply) {
@@ -345,11 +455,18 @@ void handleCommand(const String& line, Print& reply) {
     finishIconUpload(line);
   } else if (line.startsWith("HCD_PRO_ICON_CLEAR|")) {
     clearIcon(line);
-  } else if (line == "HCD_PRO_CACHE_COMMIT" && HcdFlashCache::hasPendingChanges()) {
-    HcdDisplay::beginFirmwareWrite();
-    HcdFlashCache::commit();
-    HcdDisplay::prepareForRestart();
-    ESP.restart();
+  } else if (line.startsWith("HCD_PRO_LABEL|")) {
+    updateLabel(line);
+  } else if (line == "HCD_PRO_CACHE_COMMIT") {
+    if (HcdFlashCache::hasPendingChanges()) {
+      HcdDisplay::beginFirmwareWrite();
+      HcdFlashCache::commit();
+      HcdDisplay::prepareForRestart();
+      ESP.restart();
+    } else {
+      displaySyncActive = false;
+      HcdDisplay::finishDisplaySync();
+    }
   } else if (line == "HCD_PRO_REFRESH") {
     HcdDisplay::refresh();
   } else if (line.startsWith("HCD_PRO_DISPLAY|")) {
@@ -363,18 +480,19 @@ void handleCommand(const String& line, Print& reply) {
     const uint8_t percentage = static_cast<uint8_t>(constrain(
         line.substring(separator + 1).toInt(), 0, 100));
     feedbackLedDuty = static_cast<uint8_t>(map(percentage, 0, 100, 0, 255));
-    ledcWrite(
-        HcdConfig::FEEDBACK_LED_GATE_PIN,
-        pressedKeyCount > 0 && appConnected ? feedbackLedDuty : 0);
+    writeFeedbackLed();
   } else if (line.startsWith("HCD_PRO_SLIDER_STATE|")) {
     const int separator = line.indexOf('|', 21);
     const uint8_t sliderId = separator < 0
         ? 1
         : static_cast<uint8_t>(constrain(line.substring(21, separator).toInt(), 1, 2));
     const int valueStart = separator < 0 ? 21 : separator + 1;
-    HcdDisplay::setSliderValue(
-        sliderId,
-        static_cast<uint16_t>(constrain(line.substring(valueStart).toInt(), 0, 1023)));
+    const uint16_t sliderValue = static_cast<uint16_t>(
+        constrain(line.substring(valueStart).toInt(), 0, 1023));
+    // Host-side volume/brightness synchronization establishes the reference
+    // silently; it must not look like a physical fader movement.
+    syncSliderReference(sliderId, sliderValue);
+    HcdDisplay::setSliderValue(sliderId, sliderValue);
   }
 }
 
@@ -429,6 +547,7 @@ void update() {
     displaySyncActive = false;
     HcdDisplay::finishDisplaySync();
   }
+  updateSliderFeedback();
 }
 
 void sendKeyEvent(uint8_t keyId, bool pressed) {
@@ -445,9 +564,18 @@ void sendKeyEvent(uint8_t keyId, bool pressed) {
   }
 }
 
-void sendSliderEvent(uint8_t sliderId, uint16_t value) {
+void sendSliderEvent(uint8_t sliderId, uint16_t value, bool interactionEnded) {
   if (!appConnected) {
     return;
+  }
+  if (interactionEnded) {
+    // Keep the final fader value as the next gesture's reference, but cancel
+    // every queued pulse now. A held key still keeps the bar steadily lit via
+    // writeFeedbackLed(), so slider release never interrupts key feedback.
+    syncSliderReference(sliderId, value);
+    clearSliderFeedback(false);
+  } else {
+    queueSliderFeedback(sliderId, value);
   }
   HcdUsb::sendLine(
       "HCD_SLIDER|" + String(sliderId) + "|" +

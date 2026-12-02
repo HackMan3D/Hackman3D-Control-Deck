@@ -41,11 +41,21 @@ FIRMWARE_TARGETS = {
         "esp32c3",
         "4MB",
     ),
+    "HCD-KNOB": FirmwareTarget(
+        "HCD-KNOB",
+        "Knob Deck — rotary selector",
+        "0.1.0",
+        9,
+        0,
+        "esp32",
+        "esp32c3",
+        "4MB",
+    ),
     "HCD-PLUS": FirmwareTarget("HCD-PLUS", "HCD Plus", "1.1.2", 12, 2),
     "HCD-PRO": FirmwareTarget(
         "HCD-PRO",
         "HCD Pro",
-        "1.3.6",
+        "1.4.8",
         28,
         0,
         "esp32",
@@ -247,16 +257,48 @@ class FirmwareUpdater(QObject):
         )
 
     @staticmethod
+    def esp32_flash_segments(
+        model_identifier: str = "HCD-PRO",
+    ) -> tuple[tuple[str, Path], ...]:
+        """Return only the flash regions owned by the bundled firmware.
+
+        HCD Pro stores its icon cache in SPIFFS.  Flashing Arduino's merged
+        8 MB image would overwrite that partition with padding, so Pro updates
+        use the four generated ESP32 application segments instead.  The other
+        ESP32 targets still ship as a single merged image for now.
+        """
+        target = firmware_target(model_identifier)
+        if target is None or target.architecture != "esp32":
+            raise ValueError(f"Unsupported ESP32 model: {model_identifier}")
+        firmware_directory = ASSET_DIR / "firmware"
+        if model_identifier != "HCD-PRO":
+            return (("0x0", firmware_directory / target.filename),)
+
+        prefix = (
+            firmware_directory
+            / f"HackMan3DControlDeck-{target.model_identifier}-{target.version}"
+        )
+        return (
+            ("0x0", prefix.with_name(f"{prefix.name}-bootloader.bin")),
+            ("0x8000", prefix.with_name(f"{prefix.name}-partitions.bin")),
+            ("0xe000", prefix.with_name(f"{prefix.name}-boot_app0.bin")),
+            ("0x10000", prefix.with_name(f"{prefix.name}-app.bin")),
+        )
+
+    @staticmethod
     def esptool_arguments(
         port: str,
-        firmware: Path,
+        firmware: Path | tuple[tuple[str, Path], ...],
         manual_bootloader: bool = False,
         model_identifier: str = "HCD-PRO",
     ) -> list[str]:
         target = firmware_target(model_identifier)
         if target is None or target.architecture != "esp32":
             raise ValueError(f"Unsupported ESP32 model: {model_identifier}")
-        return [
+        flash_segments = (
+            (("0x0", firmware),) if isinstance(firmware, Path) else firmware
+        )
+        arguments = [
             "--chip",
             target.esp_chip,
             "--port",
@@ -274,13 +316,16 @@ class FirmwareUpdater(QObject):
             "80m",
             "--flash-size",
             target.flash_size,
-            "0x0",
-            str(firmware),
         ]
+        for address, segment in flash_segments:
+            arguments.extend((address, str(segment)))
+        return arguments
 
     def _start_esp32_install(self, port_name: str) -> None:
-        executable, firmware = self.esp32_resource_paths(self._target.model_identifier)
-        missing = [path.name for path in (executable, firmware) if not path.is_file()]
+        executable, _ = self.esp32_resource_paths(self._target.model_identifier)
+        segments = self.esp32_flash_segments(self._target.model_identifier)
+        resources = (executable, *(path for _, path in segments))
+        missing = [path.name for path in resources if not path.is_file()]
         if missing:
             self.finished.emit(False, f"Missing firmware resource: {', '.join(missing)}")
             return
@@ -300,7 +345,7 @@ class FirmwareUpdater(QObject):
         self._process.setArguments(
             self.esptool_arguments(
                 self._original_port,
-                firmware,
+                segments,
                 model_identifier=self._target.model_identifier,
             )
         )
@@ -311,7 +356,8 @@ class FirmwareUpdater(QObject):
         """Continue after the user has placed the ESP32 in download mode."""
         if not self._busy or not self._esp32_manual_retry_pending:
             return
-        executable, firmware = self.esp32_resource_paths(self._target.model_identifier)
+        executable, _ = self.esp32_resource_paths(self._target.model_identifier)
+        segments = self.esp32_flash_segments(self._target.model_identifier)
         port = self._current_esp32_port() or self._original_port
         self._esp32_manual_retry_pending = False
         self._attempt_count += 1
@@ -325,7 +371,7 @@ class FirmwareUpdater(QObject):
         self._process.setArguments(
             self.esptool_arguments(
                 port,
-                firmware,
+                segments,
                 manual_bootloader=True,
                 model_identifier=self._target.model_identifier,
             )

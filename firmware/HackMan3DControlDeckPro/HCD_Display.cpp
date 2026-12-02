@@ -48,37 +48,78 @@ unsigned long lastMicrophoneSendAt = 0;
 bool secondFaderVisible = false;
 uint8_t currentSliderMode = 1;
 bool appIsConnected = false;
-uint32_t screenColor = 0x080808;
-uint32_t keyColor = 0x171717;
-uint32_t keyBorderColor = 0x404040;
-uint32_t headerColor = 0xFFFFFF;
+uint32_t screenColor = 0x0D0D0F;
+uint32_t keyColor = 0x1B1C1F;
+uint32_t keyBorderColor = 0x34363B;
+uint32_t headerColor = 0xF5F5F7;
 uint32_t connectionColor = 0xF02020;
 
-// The largest 64 px icon remains inside a 96 px key with a visible margin.
-constexpr uint16_t iconScales[] = {192, 256, 320, 344};
-constexpr uint16_t labelledIconScales[] = {152, 184, 208, 224};
+void applyThemePreset(uint8_t theme) {
+  // 1 = dark, 2 = light. Automatic mode is resolved by the desktop app from
+  // the host OS and reaches the firmware as one of these two concrete modes.
+  if (theme == 2) {
+    screenColor = 0xF2F2F7;
+    keyColor = 0xFFFFFF;
+    keyBorderColor = 0xD1D1D6;
+    headerColor = 0x1C1C1E;
+  } else {
+    screenColor = 0x0D0D0F;
+    keyColor = 0x1B1C1F;
+    keyBorderColor = 0x34363B;
+    headerColor = 0xF5F5F7;
+  }
+}
+
+uint32_t blendColor(uint32_t first, uint32_t second, uint8_t secondWeight) {
+  const uint8_t firstWeight = 255 - secondWeight;
+  const uint8_t red = static_cast<uint8_t>(
+      (((first >> 16) & 0xFF) * firstWeight + ((second >> 16) & 0xFF) * secondWeight) /
+      255);
+  const uint8_t green = static_cast<uint8_t>(
+      (((first >> 8) & 0xFF) * firstWeight + ((second >> 8) & 0xFF) * secondWeight) /
+      255);
+  const uint8_t blue = static_cast<uint8_t>(
+      ((first & 0xFF) * firstWeight + (second & 0xFF) * secondWeight) / 255);
+  return (static_cast<uint32_t>(red) << 16) |
+      (static_cast<uint32_t>(green) << 8) |
+      blue;
+}
+
+void styleKey(uint8_t index, bool pressed) {
+  if (index >= HcdConfig::KEY_COUNT || keyButtons[index] == nullptr) {
+    return;
+  }
+  lv_obj_t* button = keyButtons[index];
+  // Keep press feedback deliberately flat and local. The fill alone changes:
+  // this removes the visible outline around every key and avoids multi-object
+  // redraws that made rapid taps feel delayed on the RGB panel.
+  const uint32_t pressedColor = blendColor(keyColor, keyBorderColor, 72);
+  lv_obj_set_style_bg_color(
+      button,
+      lv_color_hex(pressed ? pressedColor : keyColor),
+      0);
+  lv_obj_set_style_bg_grad_dir(button, LV_GRAD_DIR_NONE, 0);
+  lv_obj_set_style_border_width(button, 0, 0);
+}
+
+// 0 = small, 1 = medium, 2 = large. The Pro keys are 91 px square and icon
+// sources are 84 px. Keep the three footprints deliberately far apart so the
+// difference remains obvious even when artwork contains transparent margins:
+// roughly 48 px, 68 px and 91 px.
+constexpr uint16_t iconScales[] = {146, 207, 277};
 
 uint16_t currentImageScale() {
-  return labelsVisible
-      ? labelledIconScales[currentIconSize]
-      : iconScales[currentIconSize];
+  return iconScales[currentIconSize];
 }
 
 void positionKeyContent(uint8_t index) {
   const bool hasIcon = !lv_obj_has_flag(keyImages[index], LV_OBJ_FLAG_HIDDEN);
-  if (labelsVisible) {
-    lv_obj_clear_flag(keyLabels[index], LV_OBJ_FLAG_HIDDEN);
-    if (hasIcon) {
-      lv_obj_align(keyImages[index], LV_ALIGN_TOP_MID, 0, 2);
-      lv_obj_align(keyLabels[index], LV_ALIGN_BOTTOM_MID, 0, -2);
-    } else {
-      lv_obj_center(keyLabels[index]);
-    }
-  } else {
-    lv_obj_add_flag(keyLabels[index], LV_OBJ_FLAG_HIDDEN);
-    if (hasIcon) {
-      lv_obj_center(keyImages[index]);
-    }
+  // The physical deck is icon-only in every size. Keep the hidden label
+  // objects for protocol compatibility with older desktop releases, but never
+  // let them reappear (including the former "Key 22...28" bottom row).
+  lv_obj_add_flag(keyLabels[index], LV_OBJ_FLAG_HIDDEN);
+  if (hasIcon) {
+    lv_obj_center(keyImages[index]);
   }
 }
 
@@ -101,11 +142,32 @@ void applyTheme() {
         connectionDot,
         lv_color_hex(appIsConnected ? connectionColor : 0x3A3A3A),
         0);
+    lv_obj_set_style_shadow_color(
+        connectionDot,
+        lv_color_hex(appIsConnected ? connectionColor : 0x3A3A3A),
+        0);
+  }
+  for (lv_obj_t* slider : {levelSlider, microphoneSlider}) {
+    if (slider == nullptr) {
+      continue;
+    }
+    lv_obj_set_style_bg_color(slider, lv_color_hex(keyBorderColor), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(slider, lv_color_hex(headerColor), LV_PART_KNOB);
+    lv_obj_set_style_border_color(slider, lv_color_hex(headerColor), LV_PART_KNOB);
+  }
+  for (lv_obj_t* icon : {
+           volumeHighIcon,
+           volumeMuteIcon,
+           microphoneHighIcon,
+           microphoneMuteIcon,
+       }) {
+    if (icon != nullptr) {
+      lv_obj_set_style_text_color(icon, lv_color_hex(headerColor), 0);
+    }
   }
   for (uint8_t index = 0; index < HcdConfig::KEY_COUNT; ++index) {
-    lv_obj_set_style_bg_color(keyButtons[index], lv_color_hex(keyColor), 0);
-    lv_obj_set_style_border_color(keyButtons[index], lv_color_hex(keyBorderColor), 0);
-    lv_obj_set_style_border_width(keyButtons[index], 1, 0);
+    styleKey(index, false);
+    lv_obj_set_style_text_color(keyLabels[index], lv_color_hex(headerColor), 0);
     lv_obj_set_style_shadow_width(keyButtons[index], 0, 0);
     lv_obj_set_style_shadow_color(keyButtons[index], lv_color_hex(0x000000), 0);
     lv_obj_set_style_shadow_offset_y(keyButtons[index], 0, 0);
@@ -120,13 +182,20 @@ void keyEvent(lv_event_t* event) {
   const uint8_t keyId = static_cast<uint8_t>(value);
   const lv_event_code_t code = lv_event_get_code(event);
   if (code == LV_EVENT_PRESSED) {
+    // Queue the user action first, then paint the small local feedback state.
+    // This keeps command latency independent of display refresh time.
     keyEventCallback(keyId, true);
+    styleKey(keyId - 1, true);
   } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
     keyEventCallback(keyId, false);
+    styleKey(keyId - 1, false);
   }
 }
 
-void updateSliderFromTouch(uint8_t sliderId, bool force) {
+void updateSliderFromTouch(
+    uint8_t sliderId,
+    bool force,
+    bool interactionEnded = false) {
   lv_indev_t* input = lv_indev_active();
   lv_obj_t* slider = sliderId == 2 ? microphoneSlider : levelSlider;
   uint16_t& displayedValue = sliderId == 2
@@ -163,7 +232,7 @@ void updateSliderFromTouch(uint8_t sliderId, bool force) {
   if (sliderEventCallback != nullptr &&
       (force || now - lastSendAt >= HcdConfig::SLIDER_SEND_INTERVAL_MS)) {
     lastSendAt = now;
-    sliderEventCallback(sliderId, value);
+    sliderEventCallback(sliderId, value, interactionEnded);
   }
 }
 
@@ -171,8 +240,13 @@ void sliderTouchEvent(lv_event_t* event) {
   const lv_event_code_t code = lv_event_get_code(event);
   const uint8_t sliderId = static_cast<uint8_t>(
       reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
-  if (code == LV_EVENT_PRESSED || code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+  if (code == LV_EVENT_PRESSED) {
     updateSliderFromTouch(sliderId, true);
+  } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+    // Forward the release explicitly.  The protocol uses it to cancel any
+    // queued light pulses immediately instead of finishing a stale sequence
+    // after the user's finger has already left the fader.
+    updateSliderFromTouch(sliderId, true, true);
   } else if (code == LV_EVENT_PRESSING) {
     updateSliderFromTouch(sliderId, false);
   }
@@ -210,6 +284,9 @@ void buildInterface() {
   lv_obj_set_style_radius(connectionDot, LV_RADIUS_CIRCLE, 0);
   lv_obj_set_style_border_width(connectionDot, 0, 0);
   lv_obj_set_style_bg_color(connectionDot, lv_color_hex(0x3A3A3A), 0);
+  lv_obj_set_style_shadow_color(connectionDot, lv_color_hex(connectionColor), 0);
+  lv_obj_set_style_shadow_width(connectionDot, 0, 0);
+  lv_obj_set_style_shadow_opa(connectionDot, LV_OPA_TRANSP, 0);
   lv_obj_align(connectionDot, LV_ALIGN_TOP_RIGHT, -30, 15);
 
   usbLabel = lv_label_create(screen);
@@ -236,11 +313,12 @@ void buildInterface() {
       (HcdConfig::DISPLAY_HEIGHT - top - bottom - gap * (rows - 1)) / rows;
 
   keybed = lv_obj_create(screen);
-  lv_obj_set_pos(keybed, 14, 46);
-  lv_obj_set_size(keybed, HcdConfig::DISPLAY_WIDTH - 28, HcdConfig::DISPLAY_HEIGHT - 60);
-  lv_obj_set_style_radius(keybed, 48, 0);
+  lv_obj_set_pos(keybed, 18, 48);
+  lv_obj_set_size(keybed, HcdConfig::DISPLAY_WIDTH - 36, HcdConfig::DISPLAY_HEIGHT - 66);
+  lv_obj_set_style_radius(keybed, 24, 0);
   lv_obj_set_style_clip_corner(keybed, true, 0);
-  lv_obj_set_style_border_width(keybed, 2, 0);
+  lv_obj_set_style_border_width(keybed, 0, 0);
+  lv_obj_set_style_pad_all(keybed, 0, 0);
   lv_obj_clear_flag(keybed, LV_OBJ_FLAG_SCROLLABLE);
 
   for (uint8_t index = 0; index < HcdConfig::KEY_COUNT; ++index) {
@@ -257,11 +335,11 @@ void buildInterface() {
         marginX + column * (buttonWidth + gap),
         top + row * (buttonHeight + gap));
     lv_obj_set_size(button, buttonWidth, buttonHeight);
-    lv_obj_set_style_radius(button, 10, 0);
+    lv_obj_set_style_radius(button, 12, 0);
     lv_obj_set_style_clip_corner(button, true, 0);
-    lv_obj_set_style_bg_color(button, lv_color_hex(0x171717), 0);
-    lv_obj_set_style_border_color(button, lv_color_hex(0x404040), 0);
-    lv_obj_set_style_border_width(button, 1, 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(keyColor), 0);
+    lv_obj_set_style_bg_grad_dir(button, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_border_width(button, 0, 0);
     lv_obj_set_style_shadow_width(button, 0, 0);
     lv_obj_add_event_cb(
         button,
@@ -273,20 +351,19 @@ void buildInterface() {
     keyLabels[index] = label;
     String defaultLabel = "Key " + String(index + 1);
     lv_label_set_text(label, defaultLabel.c_str());
-    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
     lv_obj_set_width(label, buttonWidth - 8);
-    lv_obj_set_height(label, 30);
+    lv_obj_set_height(label, 18);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(label, lv_color_hex(0xF5F5F5), 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(headerColor), 0);
     lv_obj_set_style_text_letter_space(label, -1, 0);
     lv_obj_center(label);
 
     lv_obj_t* image = lv_image_create(button);
     keyImages[index] = image;
-    // Scaling with interpolation multiplies PSRAM reads while the RGB engine
-    // is scanning another framebuffer.  Nearest-neighbour scaling remains
-    // crisp for app icons and leaves substantially more bandwidth available.
-    lv_image_set_antialias(image, false);
+    // Small and large modes scale the native 84 px bitmap. Let LVGL filter the
+    // transformation so diagonal edges and small app artwork remain smooth.
+    lv_image_set_antialias(image, true);
     lv_obj_add_flag(image, LV_OBJ_FLAG_HIDDEN);
     lv_obj_align(image, LV_ALIGN_TOP_MID, 0, 10);
   }
@@ -477,6 +554,10 @@ void setAppConnected(bool connected) {
       connectionDot,
       lv_color_hex(connected ? connectionColor : 0x3A3A3A),
       0);
+  lv_obj_set_style_shadow_color(
+      connectionDot,
+      lv_color_hex(connected ? connectionColor : 0x3A3A3A),
+      0);
   HcdLvglAdapter::unlock();
 }
 
@@ -486,15 +567,21 @@ void setColors(
     uint32_t border,
     uint32_t header,
     uint32_t led) {
+  // Theme changes arrive while the display may still be completing a frame.
+  // Do not update the remembered palette unless LVGL can apply it as well:
+  // otherwise a short lock timeout leaves the old colours on screen while
+  // subsequent identical commands appear to have already been handled.
+  if (!HcdLvglAdapter::lock(-1)) {
+    return;
+  }
   screenColor = screen & 0xFFFFFF;
   keyColor = key & 0xFFFFFF;
   keyBorderColor = border & 0xFFFFFF;
   headerColor = header & 0xFFFFFF;
   connectionColor = led & 0xFFFFFF;
-  if (HcdLvglAdapter::lock(100)) {
-    applyTheme();
-    HcdLvglAdapter::unlock();
-  }
+  applyTheme();
+  lv_obj_invalidate(lv_screen_active());
+  HcdLvglAdapter::unlock();
 }
 
 void setUsbStatus(bool connected) {
@@ -509,7 +596,10 @@ void setKeyLabel(uint8_t keyId, const String& label) {
   if (keyId == 0 || keyId > HcdConfig::KEY_COUNT || !HcdLvglAdapter::lock(50)) {
     return;
   }
-  lv_label_set_text(keyLabels[keyId - 1], label.substring(0, 24).c_str());
+  const uint8_t index = keyId - 1;
+  lv_label_set_text(keyLabels[index], label.substring(0, 24).c_str());
+  positionKeyContent(index);
+  lv_obj_invalidate(keyLabels[index]);
   HcdLvglAdapter::unlock();
 }
 
@@ -550,7 +640,7 @@ void setKeyIcon(uint8_t keyId, const uint8_t* data, size_t size) {
   } else {
     memset(&descriptor, 0, sizeof(descriptor));
     descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
-    descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+    descriptor.header.cf = LV_COLOR_FORMAT_RGB565A8;
     descriptor.header.w = HcdConfig::ICON_WIDTH;
     descriptor.header.h = HcdConfig::ICON_HEIGHT;
     descriptor.header.stride = HcdConfig::ICON_WIDTH * 2;
@@ -585,22 +675,34 @@ void setAppearance(
     uint8_t theme,
     bool secondFader,
     uint8_t sliderMode) {
-  const uint8_t nextIconSize = min(iconSize, static_cast<uint8_t>(3));
+  const uint8_t nextIconSize = min(iconSize, static_cast<uint8_t>(2));
+  // Labels were removed from the Pro display. Ignore the legacy flag so an
+  // older desktop client cannot bring them back.
+  (void)showLabels;
+  const bool nextLabelsVisible = false;
   const uint8_t nextTheme = min(theme, static_cast<uint8_t>(2));
   const uint8_t nextSliderMode = min(sliderMode, static_cast<uint8_t>(2));
   if (
-      currentIconSize == nextIconSize && !labelsVisible &&
+      currentIconSize == nextIconSize && labelsVisible == nextLabelsVisible &&
       currentTheme == nextTheme && secondFaderVisible == secondFader &&
       currentSliderMode == nextSliderMode) {
     return;
   }
+  // Wait until the display is available before committing the new state.
+  // Updating currentTheme first used to lose a light/dark change whenever
+  // LVGL was busy: the screen stayed unchanged and retries were then ignored
+  // by the equality check above.
+  if (!HcdLvglAdapter::lock(-1)) {
+    return;
+  }
   currentIconSize = nextIconSize;
-  labelsVisible = false;
+  labelsVisible = nextLabelsVisible;
+  const bool themeChanged = currentTheme != nextTheme;
   currentTheme = nextTheme;
   secondFaderVisible = secondFader;
   currentSliderMode = nextSliderMode;
-  if (!HcdLvglAdapter::lock(100)) {
-    return;
+  if (themeChanged) {
+    applyThemePreset(currentTheme);
   }
   applyTheme();
   if (currentSliderMode == 2) {
@@ -643,6 +745,7 @@ void setAppearance(
       lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
     }
   }
+  lv_obj_invalidate(lv_screen_active());
   HcdLvglAdapter::unlock();
 }
 

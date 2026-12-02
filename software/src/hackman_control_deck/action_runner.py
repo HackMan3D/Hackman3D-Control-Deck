@@ -67,15 +67,7 @@ class ActionRunner(QObject):
     @staticmethod
     def _set_absolute_volume(level: int) -> None:
         if sys.platform == "darwin":
-            result = subprocess.run(  # noqa: S603
-                ["osascript", "-e", f"set volume output volume {level}"],
-                check=False,
-                close_fds=True,
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode:
-                raise RuntimeError(result.stderr.strip() or "Could not set the volume")
+            ActionRunner._macos_set_audio_level("output", level)
             return
         if sys.platform == "win32":
             ActionRunner._windows_endpoint_volume().SetMasterVolumeLevelScalar(
@@ -91,14 +83,7 @@ class ActionRunner(QObject):
     @staticmethod
     def _absolute_volume() -> int:
         if sys.platform == "darwin":
-            result = subprocess.run(  # noqa: S603
-                ["osascript", "-e", "output volume of (get volume settings)"],
-                check=True,
-                close_fds=True,
-                capture_output=True,
-                text=True,
-            )
-            return max(0, min(100, round(float(result.stdout.strip()))))
+            return ActionRunner._macos_audio_level("output")
         if sys.platform == "win32":
             scalar = ActionRunner._windows_endpoint_volume().GetMasterVolumeLevelScalar()
             return max(0, min(100, round(float(scalar) * 100)))
@@ -109,15 +94,7 @@ class ActionRunner(QObject):
     @staticmethod
     def _set_absolute_microphone(level: int) -> None:
         if sys.platform == "darwin":
-            result = subprocess.run(  # noqa: S603
-                ["osascript", "-e", f"set volume input volume {level}"],
-                check=False,
-                close_fds=True,
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode:
-                raise RuntimeError(result.stderr.strip() or "Could not set microphone volume")
+            ActionRunner._macos_set_audio_level("input", level)
             return
         if sys.platform == "win32":
             ActionRunner._windows_microphone_endpoint().SetMasterVolumeLevelScalar(
@@ -133,20 +110,114 @@ class ActionRunner(QObject):
     @staticmethod
     def _absolute_microphone() -> int:
         if sys.platform == "darwin":
-            result = subprocess.run(  # noqa: S603
-                ["osascript", "-e", "input volume of (get volume settings)"],
-                check=True,
-                close_fds=True,
-                capture_output=True,
-                text=True,
-            )
-            return max(0, min(100, round(float(result.stdout.strip()))))
+            return ActionRunner._macos_audio_level("input")
         if sys.platform == "win32":
             scalar = ActionRunner._windows_microphone_endpoint().GetMasterVolumeLevelScalar()
             return max(0, min(100, round(float(scalar) * 100)))
         if sys.platform.startswith("linux"):
             return ActionRunner._linux_audio_level("source")
         raise OSError("Microphone level is unavailable on this platform")
+
+    @staticmethod
+    def _macos_audio_level(direction: str) -> int:
+        """Read the CoreAudio master level without spawning a visible helper."""
+        core_audio, device, address_type = ActionRunner._macos_audio_device(direction)
+        address = address_type(
+            ActionRunner._fourcc("vmvc"),
+            ActionRunner._fourcc("outp" if direction == "output" else "inpt"),
+            0,
+        )
+        value = ctypes.c_float()
+        size = ctypes.c_uint32(ctypes.sizeof(value))
+        status = core_audio.AudioObjectGetPropertyData(
+            device,
+            ctypes.byref(address),
+            0,
+            None,
+            ctypes.byref(size),
+            ctypes.byref(value),
+        )
+        if status != 0:
+            raise OSError(f"CoreAudio could not read the {direction} level ({status})")
+        return max(0, min(100, round(float(value.value) * 100)))
+
+    @staticmethod
+    def _macos_set_audio_level(direction: str, level: int) -> None:
+        """Set the CoreAudio master level without launching osascript every time."""
+        core_audio, device, address_type = ActionRunner._macos_audio_device(direction)
+        address = address_type(
+            ActionRunner._fourcc("vmvc"),
+            ActionRunner._fourcc("outp" if direction == "output" else "inpt"),
+            0,
+        )
+        value = ctypes.c_float(max(0, min(100, int(level))) / 100.0)
+        status = core_audio.AudioObjectSetPropertyData(
+            device,
+            ctypes.byref(address),
+            0,
+            None,
+            ctypes.sizeof(value),
+            ctypes.byref(value),
+        )
+        if status != 0:
+            raise OSError(f"CoreAudio could not set the {direction} level ({status})")
+
+    @staticmethod
+    def _macos_audio_device(direction: str):
+        if direction not in {"output", "input"}:
+            raise ValueError(f"Unsupported CoreAudio direction: {direction}")
+
+        class AudioObjectPropertyAddress(ctypes.Structure):
+            _fields_ = [
+                ("mSelector", ctypes.c_uint32),
+                ("mScope", ctypes.c_uint32),
+                ("mElement", ctypes.c_uint32),
+            ]
+
+        core_audio = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreAudio.framework/CoreAudio"
+        )
+        core_audio.AudioObjectGetPropertyData.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(AudioObjectPropertyAddress),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        core_audio.AudioObjectGetPropertyData.restype = ctypes.c_int32
+        core_audio.AudioObjectSetPropertyData.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(AudioObjectPropertyAddress),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        core_audio.AudioObjectSetPropertyData.restype = ctypes.c_int32
+
+        device = ctypes.c_uint32()
+        size = ctypes.c_uint32(ctypes.sizeof(device))
+        default_device = AudioObjectPropertyAddress(
+            ActionRunner._fourcc("dOut" if direction == "output" else "dIn "),
+            ActionRunner._fourcc("glob"),
+            0,
+        )
+        status = core_audio.AudioObjectGetPropertyData(
+            1,
+            ctypes.byref(default_device),
+            0,
+            None,
+            ctypes.byref(size),
+            ctypes.byref(device),
+        )
+        if status != 0 or device.value == 0:
+            raise OSError(f"CoreAudio could not find the default {direction} device ({status})")
+        return core_audio, device.value, AudioObjectPropertyAddress
+
+    @staticmethod
+    def _fourcc(value: str) -> int:
+        return int.from_bytes(value.encode("ascii"), byteorder="big", signed=False)
 
     @staticmethod
     def _windows_endpoint_volume():

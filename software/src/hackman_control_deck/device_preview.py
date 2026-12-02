@@ -43,6 +43,7 @@ class DevicePreview(QWidget):
     control_selected = Signal(str)
     long_press_control_selected = Signal(str)
     application_dropped = Signal(str, str)
+    add_control_requested = Signal()
 
     _SOURCE_WIDTH = 1536
     _SOURCE_HEIGHT = 1024
@@ -98,9 +99,11 @@ class DevicePreview(QWidget):
         self._pro_slider_value = 50
         self._pro_microphone_value = 50
         self._pro_second_fader = False
+        self._pro_icon_size = 1
         self._base_long_press_icons: dict[str, QIcon] = {}
         self._base_long_press_cells: dict[str, QRect] = {}
         self._base_long_press_label = "Long press"
+        self._knob_visible_controls: set[str] | None = None
         self._pro_colors = {
             "screen": "#080808",
             "key": "#171717",
@@ -110,6 +113,7 @@ class DevicePreview(QWidget):
         }
 
         self.buttons: dict[str, QToolButton] = {}
+        self._add_button: QToolButton | None = None
         self._configure_controls()
 
     def clear_model(self) -> None:
@@ -130,7 +134,7 @@ class DevicePreview(QWidget):
     ) -> None:
         normalized_model = (
             model_identifier
-            if model_identifier in {"HCD-BASE", "HCD-C3-TEST", "HCD-PLUS", "HCD-PRO"}
+            if model_identifier in {"HCD-BASE", "HCD-C3-TEST", "HCD-KNOB", "HCD-PLUS", "HCD-PRO"}
             else "HCD-BASE"
         )
         if (
@@ -150,6 +154,9 @@ class DevicePreview(QWidget):
         for button in self.buttons.values():
             button.deleteLater()
         self.buttons.clear()
+        if self._add_button is not None:
+            self._add_button.deleteLater()
+            self._add_button = None
         identifiers = [str(index) for index in range(1, self._key_count + 1)]
         identifiers.extend(
             f"P{index}" for index in range(1, self._potentiometer_count + 1)
@@ -170,6 +177,14 @@ class DevicePreview(QWidget):
             )
             self.buttons[identifier] = button
             button.show()
+        if self._model_identifier == "HCD-KNOB":
+            self._add_button = QToolButton(self)
+            self._add_button.setObjectName("deviceKey")
+            self._add_button.setText("+")
+            self._add_button.setToolTip("Add a new carousel action")
+            self._add_button.setProperty("addAction", True)
+            self._add_button.clicked.connect(self.add_control_requested.emit)
+            self._add_button.show()
         self._apply_pro_button_colors()
 
     def set_pro_colors(self, colors: dict[str, str]) -> None:
@@ -190,26 +205,63 @@ class DevicePreview(QWidget):
         if self._model_identifier in {"HCD-BASE", "HCD-C3-TEST"}:
             self.update()
 
+    def set_knob_visible_controls(self, identifiers: set[str]) -> None:
+        """Only show configured carousel entries, followed by the add button."""
+        normalized = {str(identifier) for identifier in identifiers}
+        if normalized == self._knob_visible_controls:
+            return
+        self._knob_visible_controls = normalized
+        if self._model_identifier == "HCD-KNOB":
+            self._layout_knob_controls()
+            self.update()
+
     def _apply_pro_button_colors(self) -> None:
         if self._model_identifier != "HCD-PRO":
             for button in self.buttons.values():
                 button.setStyleSheet("")
             return
         key = self._pro_colors["key"]
-        border = self._pro_colors["border"]
         header = self._pro_colors["header"]
+        key_color = QColor(key)
+        hover = (
+            key_color.darker(106).name()
+            if key_color.lightness() > 145
+            else key_color.lighter(118).name()
+        )
+        pressed = (
+            key_color.darker(114).name()
+            if key_color.lightness() > 145
+            else key_color.lighter(130).name()
+        )
         style = f"""
             QToolButton#deviceKey {{
-                background: {key}; color: {header};
-                border: 2px solid {border}; border-radius: 10px; padding: 3px;
+                background: {key};
+                color: {header};
+                border: none;
+                border-radius: 10px;
+                padding: 2px;
             }}
-            QToolButton#deviceKey:hover,
-            QToolButton#deviceKey[selected=\"true\"] {{ border-color: {header}; }}
+            QToolButton#deviceKey:hover {{
+                background: {hover};
+                border: none;
+            }}
+            QToolButton#deviceKey[selected=\"true\"] {{
+                background: {key};
+                border: 2px solid {header};
+            }}
             QToolButton#deviceKey[active=\"true\"] {{
-                background: {border}; color: {header}; border-color: {header};
+                background: {pressed};
+                color: {header};
+                border: 2px solid {header};
+            }}
+            QToolButton#deviceKey:pressed {{
+                background: {pressed};
+                border: 2px solid {header};
             }}
         """
         for button in self.buttons.values():
+            # Mirror the physical Pro display: all three sizes are icon-only.
+            button.setToolButtonStyle(Qt.ToolButtonIconOnly)
             button.setStyleSheet(style)
 
     def set_connection_active(self, active: bool) -> None:
@@ -244,6 +296,16 @@ class DevicePreview(QWidget):
         self._layout_controls()
         self.update()
 
+    def set_pro_icon_size(self, size: int) -> None:
+        normalized = max(0, min(2, int(size)))
+        if normalized == self._pro_icon_size:
+            return
+        self._pro_icon_size = normalized
+        if self._model_identifier == "HCD-PRO":
+            self._apply_pro_button_colors()
+            self._layout_pro_controls()
+            self.update()
+
     def paintEvent(self, event: QPaintEvent) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
@@ -251,6 +313,8 @@ class DevicePreview(QWidget):
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         if self._model_identifier == "HCD-PLUS":
             self._paint_plus_device(painter)
+        elif self._model_identifier == "HCD-KNOB":
+            self._paint_knob_device(painter)
         elif self._model_identifier == "HCD-PRO":
             self._paint_pro_device(painter)
         elif self._model_identifier == "HCD-C3-TEST":
@@ -274,9 +338,9 @@ class DevicePreview(QWidget):
             if self._model_identifier == "HCD-BASE"
             else max(0.45, min(self.width() / 900, self.height() / 600))
         )
-        if self._connection_active:
+        if self._connection_active and self._model_identifier != "HCD-KNOB":
             self._paint_connection_led(painter, scale)
-        if self._feedback_active and self._model_identifier != "HCD-C3-TEST":
+        if self._feedback_active and self._model_identifier not in {"HCD-C3-TEST", "HCD-KNOB"}:
             self._paint_feedback_led(painter, scale)
 
     def _paint_base_long_press_preview(self, painter: QPainter) -> None:
@@ -389,17 +453,41 @@ class DevicePreview(QWidget):
             painter.drawEllipse(center, radius, radius)
         painter.restore()
 
+    def _paint_knob_device(self, painter: QPainter) -> None:
+        panel = self.rect().adjusted(22, max(36, self.height() // 4), -22, -max(36, self.height() // 4))
+        painter.save()
+        painter.setPen(QPen(QColor(255, 255, 255, 70), 2))
+        painter.setBrush(QColor(8, 8, 10, 238))
+        painter.drawRoundedRect(panel, 24, 24)
+        painter.setPen(QColor("#FFFFFF"))
+        font = painter.font()
+        font.setBold(True)
+        font.setPixelSize(max(16, round(panel.height() * 0.10)))
+        painter.setFont(font)
+        painter.drawText(panel.adjusted(24, 12, -24, -12), Qt.AlignTop, "KNOB DECK · CAROUSEL")
+        painter.setPen(QColor(255, 255, 255, 110))
+        painter.drawText(panel.adjusted(14, 0, -14, 0), Qt.AlignVCenter | Qt.AlignLeft, "‹")
+        painter.drawText(panel.adjusted(14, 0, -14, 0), Qt.AlignVCenter | Qt.AlignRight, "›")
+        painter.restore()
+
     def _paint_pro_device(self, painter: QPainter) -> None:
         panel = self._pro_panel()
         painter.save()
-        painter.setPen(QPen(QColor("#555555"), 2))
-        painter.setBrush(QColor(self._pro_colors["screen"]))
+        screen_color = QColor(self._pro_colors["screen"])
+        painter.setPen(QPen(QColor(self._pro_colors["border"]), 2))
+        painter.setBrush(screen_color.darker(108))
         painter.drawRoundedRect(panel, 24, 24)
+
         screen = panel.adjusted(18, 18, -18, -18)
-        painter.setPen(QPen(QColor("#303030"), 2))
-        painter.setBrush(QColor(self._pro_colors["screen"]).lighter(112))
+        painter.setPen(QPen(QColor(self._pro_colors["border"]), 1))
+        painter.setBrush(screen_color)
         painter.drawRoundedRect(screen, 14, 14)
+
         painter.setPen(QColor(self._pro_colors["header"]))
+        header_font = painter.font()
+        header_font.setBold(True)
+        header_font.setPixelSize(max(12, round(screen.height() * 0.035)))
+        painter.setFont(header_font)
         painter.drawText(
             screen.adjusted(18, 8, -18, -8),
             Qt.AlignTop | Qt.AlignLeft,
@@ -407,19 +495,19 @@ class DevicePreview(QWidget):
         )
         slider_area = screen.adjusted(round(screen.width() * 0.92), 50, -14, -24)
         rail_x = slider_area.center().x()
-        painter.setPen(QPen(QColor("#555555"), 3))
+        painter.setPen(QPen(QColor(self._pro_colors["border"]), 3))
         painter.drawLine(rail_x, slider_area.top(), rail_x, slider_area.bottom())
         knob_y = round(
             slider_area.bottom()
             - slider_area.height() * (self._pro_slider_value / 100.0)
         )
-        painter.setPen(QPen(QColor("#ffffff"), 2))
-        painter.setBrush(QColor("#e8e8e8"))
+        painter.setPen(QPen(QColor(self._pro_colors["border"]), 2))
+        painter.setBrush(QColor(self._pro_colors["header"]))
         painter.drawRoundedRect(rail_x - 12, knob_y - 7, 24, 14, 5, 5)
         if self._pro_second_fader:
             keys_area = screen.adjusted(20, 50, -round(screen.width() * 0.11), -24)
             microphone_x = round(keys_area.left() + keys_area.width() * 0.93)
-            painter.setPen(QPen(QColor("#555555"), 3))
+            painter.setPen(QPen(QColor(self._pro_colors["border"]), 3))
             painter.drawLine(
                 microphone_x, slider_area.top(), microphone_x, slider_area.bottom()
             )
@@ -427,8 +515,8 @@ class DevicePreview(QWidget):
                 slider_area.bottom()
                 - slider_area.height() * (self._pro_microphone_value / 100.0)
             )
-            painter.setPen(QPen(QColor("#ffffff"), 2))
-            painter.setBrush(QColor("#e8e8e8"))
+            painter.setPen(QPen(QColor(self._pro_colors["border"]), 2))
+            painter.setBrush(QColor(self._pro_colors["header"]))
             painter.drawRoundedRect(
                 microphone_x - 12, microphone_y - 7, 24, 14, 5, 5
             )
@@ -447,6 +535,14 @@ class DevicePreview(QWidget):
         elif self._model_identifier == "HCD-PLUS":
             panel = self._plus_panel()
             center = QPointF(panel.right() - 32, panel.top() + 32)
+        elif self._model_identifier == "HCD-KNOB":
+            panel = self.rect().adjusted(
+                max(22, self.width() // 12),
+                max(24, self.height() // 12),
+                -max(22, self.width() // 12),
+                -max(24, self.height() // 12),
+            )
+            center = QPointF(panel.right() - 30, panel.top() + 30)
         elif self._model_identifier == "HCD-C3-TEST":
             center = self._map_slim_point(self._SLIM_CONNECTION_LED_CENTER, scale)
         else:
@@ -565,6 +661,9 @@ class DevicePreview(QWidget):
         if self._model_identifier == "HCD-PLUS":
             self._layout_plus_controls()
             return
+        if self._model_identifier == "HCD-KNOB":
+            self._layout_knob_controls()
+            return
         if self._model_identifier == "HCD-PRO":
             self._layout_pro_controls()
             return
@@ -603,6 +702,41 @@ class DevicePreview(QWidget):
                 continue
             center_x = self._slim_image_rect.left() + round(center[0] * scale)
             center_y = self._slim_image_rect.top() + round(center[1] * scale)
+            button.setIconSize(QSize(icon_size, icon_size))
+            button.setGeometry(
+                center_x - button_width // 2,
+                center_y - button_height // 2,
+                button_width,
+                button_height,
+            )
+            button.raise_()
+
+    def _layout_knob_controls(self) -> None:
+        panel = self.rect().adjusted(22, max(36, self.height() // 4), -22, -max(36, self.height() // 4))
+        area = panel.adjusted(42, 46, -42, -22)
+        visible_ids = self._knob_visible_controls
+        ordered = [
+            self.buttons[key]
+            for key in sorted(self.buttons, key=lambda value: int(value))
+            if visible_ids is None or key in visible_ids
+        ]
+        for key, button in self.buttons.items():
+            button.setVisible(visible_ids is None or key in visible_ids)
+        if self._add_button is not None:
+            ordered.append(self._add_button)
+            self._add_button.show()
+        item_count = len(ordered)
+        columns = max(1, item_count)
+        rows = 1
+        cell_width = area.width() / columns
+        cell_height = area.height() / rows
+        button_width = max(46, round(cell_width * 0.84))
+        button_height = max(46, round(cell_height * 0.80))
+        icon_size = max(20, round(min(button_width, button_height) * 0.42))
+        for position, button in enumerate(ordered):
+            row, column = divmod(position, columns)
+            center_x = round(area.left() + (column + 0.5) * cell_width)
+            center_y = round(area.top() + (row + 0.5) * cell_height)
             button.setIconSize(QSize(icon_size, icon_size))
             button.setGeometry(
                 center_x - button_width // 2,
@@ -669,6 +803,10 @@ class DevicePreview(QWidget):
         gap = max(6, round(min(screen.width(), screen.height()) * 0.018))
         cell_width = (screen.width() - gap * (columns - 1)) / columns
         cell_height = (screen.height() - gap * (rows - 1)) / rows
+        # Match the clearly separated physical footprints: small, medium and
+        # full-key.  The old 0.84/1.0 pair looked virtually identical once an
+        # app icon's transparent margins were taken into account.
+        icon_ratio = {0: 0.53, 1: 0.75, 2: 1.0}[self._pro_icon_size]
         for index in range(1, self._key_count + 1):
             row = (index - 1) // columns
             column = (index - 1) % columns
@@ -676,8 +814,8 @@ class DevicePreview(QWidget):
             button.setVisible(not self._pro_second_fader or column != 6)
             button.setIconSize(
                 QSize(
-                    max(24, round(cell_height * 0.42)),
-                    max(24, round(cell_height * 0.42)),
+                    max(24, round(min(cell_width, cell_height) * icon_ratio)),
+                    max(24, round(min(cell_width, cell_height) * icon_ratio)),
                 )
             )
             button.setGeometry(

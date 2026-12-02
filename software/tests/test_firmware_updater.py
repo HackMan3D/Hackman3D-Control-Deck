@@ -5,13 +5,13 @@ from types import SimpleNamespace
 import pytest
 
 from hackman_control_deck.device import HcdDeviceManager
-from hackman_control_deck.firmware_dialog import FirmwareDialog
 from hackman_control_deck.firmware_updater import (
     BUNDLED_FIRMWARE_VERSION,
     BUNDLED_MODEL_IDENTIFIER,
     FIRMWARE_TARGETS,
     FirmwareUpdater,
     firmware_update_available,
+    firmware_version_tuple,
 )
 
 
@@ -74,25 +74,49 @@ def test_bundled_hcd_plus_firmware_is_valid_intel_hex() -> None:
     assert ":00000001FF" in content
 
 
-def test_bundled_hcd_pro_firmware_is_a_complete_8mb_esp32_image() -> None:
-    executable, firmware = FirmwareUpdater.esp32_resource_paths("HCD-PRO")
+def test_bundled_hcd_pro_firmware_preserves_the_spiffs_icon_cache() -> None:
+    executable, _ = FirmwareUpdater.esp32_resource_paths("HCD-PRO")
+    segments = FirmwareUpdater.esp32_flash_segments("HCD-PRO")
 
-    assert FIRMWARE_TARGETS["HCD-PRO"].version == "1.3.6"
+    assert FIRMWARE_TARGETS["HCD-PRO"].version == "1.4.8"
     assert executable.is_file()
-    assert firmware.read_bytes()[:1] == b"\xE9"
-    assert firmware.stat().st_size == 8 * 1024 * 1024
+    assert [address for address, _ in segments] == [
+        "0x0",
+        "0x8000",
+        "0xe000",
+        "0x10000",
+    ]
+    assert all(path.is_file() for _, path in segments)
+    assert segments[0][1].read_bytes()[:1] == b"\xE9"
+    assert segments[-1][1].read_bytes()[:1] == b"\xE9"
+    assert sum(path.stat().st_size for _, path in segments) < 1024 * 1024
 
 
-def test_esptool_arguments_target_the_esp32s3_full_flash_image() -> None:
+def test_esptool_arguments_target_only_the_esp32s3_firmware_segments() -> None:
+    segments = (
+        ("0x0", Path("bootloader.bin")),
+        ("0x8000", Path("partitions.bin")),
+        ("0xe000", Path("boot_app0.bin")),
+        ("0x10000", Path("app.bin")),
+    )
     arguments = FirmwareUpdater.esptool_arguments(
-        "/dev/cu.usbmodem101", Path("firmware.bin")
+        "/dev/cu.usbmodem101", segments
     )
 
     assert arguments[:2] == ["--chip", "esp32s3"]
     assert "460800" in arguments
     assert arguments[arguments.index("--before") + 1] == "default-reset"
     assert arguments[arguments.index("--flash-mode") + 1] == "dio"
-    assert arguments[-2:] == ["0x0", "firmware.bin"]
+    assert arguments[-8:] == [
+        "0x0",
+        "bootloader.bin",
+        "0x8000",
+        "partitions.bin",
+        "0xe000",
+        "boot_app0.bin",
+        "0x10000",
+        "app.bin",
+    ]
 
 
 def test_manual_esp32_flash_does_not_reset_the_bootloader() -> None:
@@ -171,7 +195,7 @@ def test_usb_device_candidates_are_prioritized_for_discovery() -> None:
     )
 
 
-def test_waveshare_usb_bridge_suggests_hcd_pro() -> None:
+def test_waveshare_usb_bridge_is_offered_for_firmware() -> None:
     port = PortInfo(
         "cu.usbmodem5ABA0551801",
         "USB Single Serial",
@@ -179,7 +203,7 @@ def test_waveshare_usb_bridge_suggests_hcd_pro() -> None:
         product_identifier=0x55D3,
     )
 
-    assert FirmwareDialog._suggested_model_for_port(port) == "HCD-PRO"
+    assert FirmwareUpdater.is_compatible_port(port)
 
 
 def test_firmware_update_detection_compares_versions_numerically() -> None:
@@ -208,7 +232,15 @@ def test_firmware_update_detection_compares_versions_numerically() -> None:
     assert firmware_update_available("1.3.3", "HCD-PRO")
     assert firmware_update_available("1.3.4", "HCD-PRO")
     assert firmware_update_available("1.3.5", "HCD-PRO")
-    assert not firmware_update_available("1.3.6", "HCD-PRO")
+    assert firmware_update_available("1.3.6", "HCD-PRO")
+    assert firmware_update_available("1.3.7", "HCD-PRO")
+    assert firmware_update_available("1.3.8", "HCD-PRO")
+    assert firmware_update_available("1.3.9", "HCD-PRO")
+    assert firmware_update_available("1.4.0", "HCD-PRO")
+    assert firmware_update_available("1.4.5", "HCD-PRO")
+    assert firmware_update_available("1.4.6", "HCD-PRO")
+    assert firmware_update_available("1.4.7", "HCD-PRO")
+    assert not firmware_update_available("1.4.8", "HCD-PRO")
 
 
 def test_avrdude_arguments_target_caterina_atmega32u4() -> None:
@@ -289,7 +321,7 @@ def test_windows_uses_bundled_executable(monkeypatch) -> None:
 
 
 def test_firmware_versions_are_compared_numerically() -> None:
-    assert FirmwareDialog._version_tuple("1.10.0") > FirmwareDialog._version_tuple("1.9.9")
+    assert firmware_version_tuple("1.10.0") > firmware_version_tuple("1.9.9")
 
 
 def test_verified_flash_is_successful_despite_bootloader_exit_error() -> None:

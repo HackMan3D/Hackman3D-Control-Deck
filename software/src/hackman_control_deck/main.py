@@ -23,17 +23,14 @@ def main() -> int:
     if sys.platform == "win32":
         QCoreApplication.setAttribute(Qt.AA_UseSoftwareOpenGL)
 
-    # Starting the app again while it is already running in the tray used to
-    # create another full window.  The overlapping windows looked like stale
-    # or cropped UI fragments, especially after resizing.  Keep one desktop
-    # instance per Windows session and let QLockFile clean up after crashes.
-    instance_lock: QLockFile | None = None
-    if sys.platform == "win32":
-        lock_path = Path(tempfile.gettempdir()) / "hackman3d-control-deck.lock"
-        instance_lock = QLockFile(str(lock_path))
-        instance_lock.setStaleLockTime(30_000)
-        if not instance_lock.tryLock(0):
-            return 0
+    # Keep one desktop instance per user session on every platform.  Apart
+    # from overlapping windows, short-lived duplicate macOS launches can make
+    # the Dock icon flash while a controller is connecting.
+    lock_path = Path(tempfile.gettempdir()) / "hackman3d-control-deck.lock"
+    instance_lock = QLockFile(str(lock_path))
+    instance_lock.setStaleLockTime(30_000)
+    if not instance_lock.tryLock(0):
+        return 0
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")

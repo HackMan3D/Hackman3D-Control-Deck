@@ -4,6 +4,7 @@ from hackman_control_deck.models import Action, Profile
 from pynput.keyboard import Key
 from pathlib import Path
 from types import SimpleNamespace
+import plistlib
 
 import pytest
 from PySide6.QtGui import QIcon
@@ -339,6 +340,74 @@ def test_windows_shortcut_icon_does_not_spawn_blocking_resolver(
     MainWindow._application_icon(window, str(shortcut))  # type: ignore[arg-type]
 
     assert provider_calls == [str(shortcut)]
+
+
+def test_macos_bundle_icon_path_uses_declared_native_icns(tmp_path: Path) -> None:
+    bundle = tmp_path / "Example.app"
+    resources = bundle / "Contents" / "Resources"
+    resources.mkdir(parents=True)
+    (resources / "AppIcon.icns").write_bytes(b"native icon placeholder")
+    (bundle / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIconFile": "AppIcon"})
+    )
+
+    assert MainWindow._macos_bundle_icon_path(bundle) == resources / "AppIcon.icns"
+
+
+def test_macos_bundle_icon_path_handles_asset_catalog_declarations(tmp_path: Path) -> None:
+    bundle = tmp_path / "Example.app"
+    resources = bundle / "Contents" / "Resources"
+    resources.mkdir(parents=True)
+    (resources / "Primary.icns").write_bytes(b"native icon placeholder")
+    (bundle / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIcons": {
+                    "CFBundlePrimaryIcon": {"CFBundleIconFiles": ["Primary"]}
+                }
+            }
+        )
+    )
+
+    assert MainWindow._macos_bundle_icon_path(bundle) == resources / "Primary.icns"
+
+
+def test_macos_application_icon_prefers_bundle_artwork(monkeypatch, tmp_path: Path) -> None:
+    bundle = tmp_path / "Example.app"
+    bundle.mkdir()
+    native_icon = tmp_path / "AppIcon.icns"
+    native_icon.touch()
+    loaded: list[str] = []
+
+    class FakeIcon:
+        def __init__(self, path: str = "") -> None:
+            loaded.append(path)
+
+        @staticmethod
+        def isNull() -> bool:
+            return False
+
+    window = SimpleNamespace(
+        _application_icon_cache={},
+        _macos_bundle_icon_path=lambda path: native_icon,
+        _file_icon_provider=SimpleNamespace(
+            icon=lambda _info: pytest.fail("the low-resolution Finder icon was used")
+        ),
+    )
+    monkeypatch.setattr("hackman_control_deck.main_window.sys.platform", "darwin")
+    monkeypatch.setattr("hackman_control_deck.main_window.QIcon", FakeIcon)
+    normalized: list[FakeIcon] = []
+    monkeypatch.setattr(
+        MainWindow,
+        "_trimmed_icon",
+        staticmethod(lambda candidate: normalized.append(candidate) or candidate),
+    )
+
+    icon = MainWindow._application_icon(window, str(bundle))  # type: ignore[arg-type]
+
+    assert isinstance(icon, FakeIcon)
+    assert loaded == [str(native_icon)]
+    assert normalized == [icon]
 
 
 def test_shutdown_command_is_saved_on_pro_key_28() -> None:

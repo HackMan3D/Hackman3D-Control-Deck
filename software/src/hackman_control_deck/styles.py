@@ -20,10 +20,76 @@ QFrame#topBar, QFrame#sidebar, QFrame#editor, QFrame#devicePanel, QFrame#support
     border: 1px solid #2b2b2b;
     border-radius: 12px;
 }
+QFrame#deviceTabsFrame {
+    background: #0d0d0d;
+    border: 1px solid #2b2b2b;
+    border-radius: 10px;
+}
+QLabel#deviceTabsLabel {
+    color: #a8a8a8;
+    font-weight: 650;
+    padding: 0 5px;
+}
+QTabBar#deviceTabs::tab {
+    background: #171717;
+    color: #b8b8b8;
+    border: 1px solid #3a3a3a;
+    border-radius: 8px;
+    padding: 8px 18px;
+    margin-right: 6px;
+    min-width: 105px;
+}
+QTabBar#deviceTabs::tab:hover {
+    color: #ffffff;
+    border-color: #777777;
+    background: #222222;
+}
+QTabBar#deviceTabs::tab:selected {
+    background: #f4f4f4;
+    color: #080808;
+    border-color: #ffffff;
+    font-weight: 700;
+}
 QFrame#firmwareCard {
     background: #151515;
     border: 1px solid #343434;
     border-radius: 9px;
+}
+QScrollArea#firmwareScroll QScrollBar:vertical {
+    background: #101010;
+    width: 7px;
+    border: 0;
+}
+QScrollArea#firmwareScroll QScrollBar::handle:vertical {
+    background: #535353;
+    border-radius: 3px;
+    min-height: 24px;
+}
+QScrollArea#firmwareScroll QScrollBar::add-line:vertical,
+QScrollArea#firmwareScroll QScrollBar::sub-line:vertical { height: 0; }
+QScrollArea#firmwareScroll QScrollBar::add-page:vertical,
+QScrollArea#firmwareScroll QScrollBar::sub-page:vertical { background: transparent; }
+QToolButton#firmwareModelCard {
+    background: #141414;
+    color: #efefef;
+    border: 2px solid #303030;
+    border-radius: 10px;
+    padding: 5px;
+    font-weight: 650;
+}
+QToolButton#firmwareModelCard:hover { background: #222222; border-color: #727272; }
+QToolButton#firmwareModelCard:focus { border-color: #a7a7a7; }
+QToolButton#firmwareModelCard:checked { background: #182b36; border-color: #66c8ff; }
+QToolButton#firmwareModelCard:checked:focus { border-color: #b9e8ff; }
+QToolButton#firmwareModelCard:disabled { color: #969696; }
+QLabel#firmwareBetaBadge {
+    background: #3a2a12;
+    color: #ffd789;
+    border: 1px solid #6b5228;
+    border-radius: 6px;
+    padding: 1px 5px;
+    font-size: 8pt;
+    font-weight: 700;
 }
 QFrame#supportBanner { background: #141414; }
 QFrame#roadmapBanner { background: #0d0d0d; }
@@ -73,11 +139,16 @@ QPushButton#conflictButton {
     border-color: #7a5b1d;
 }
 QPushButton#conflictButton:hover { border-color: #ffcc66; }
-QPushButton#accent {
+QPushButton#accent, QPushButton#firmwareInstall, QPushButton#firmwareUpdate {
     background: #f4f4f4;
     color: #080808;
     border-color: #ffffff;
     font-weight: 700;
+}
+QPushButton#firmwareInstall:disabled, QPushButton#firmwareUpdate:disabled {
+    background: #181818;
+    color: #858585;
+    border-color: #343434;
 }
 QPushButton#supportAccent {
     background: #f4f4f4;

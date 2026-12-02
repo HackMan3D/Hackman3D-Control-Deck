@@ -6,13 +6,17 @@
  */
 
 #include "HCD_Display.h"
+#include "HCD_Config.h"
 #include "HCD_FlashCache.h"
 #include "HCD_Protocol.h"
 
 void setup() {
   Serial.begin(115200);
   Serial0.begin(115200);
-  delay(200);
+  // USB initialization is asynchronous. Display startup below takes much
+  // longer than this short settling period, so a 200 ms blocking wait only
+  // delayed the first usable handshake.
+  delay(20);
   Serial.println(F("HackMan3D Control Deck Pro starting"));
   Serial0.println(F("HackMan3D Control Deck Pro starting"));
 
@@ -28,8 +32,10 @@ void setup() {
   }
   HcdFlashCache::applyPreloadedIcons();
   HcdProtocol::begin();
-  Serial.println(F("HCD_READY|1.3.6"));
-  Serial0.println(F("HCD_READY|1.3.6"));
+  Serial.print(F("HCD_READY|"));
+  Serial.println(HcdConfig::FIRMWARE_VERSION);
+  Serial0.print(F("HCD_READY|"));
+  Serial0.println(HcdConfig::FIRMWARE_VERSION);
 }
 
 void loop() {

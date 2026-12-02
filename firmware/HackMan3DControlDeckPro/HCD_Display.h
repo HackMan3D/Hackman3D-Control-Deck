@@ -5,7 +5,10 @@
 namespace HcdDisplay {
 
 using KeyEventCallback = void (*)(uint8_t keyId, bool pressed);
-using SliderEventCallback = void (*)(uint8_t sliderId, uint16_t value);
+using SliderEventCallback = void (*)(
+    uint8_t sliderId,
+    uint16_t value,
+    bool interactionEnded);
 
 bool begin(KeyEventCallback callback, SliderEventCallback sliderCallback);
 void setAppConnected(bool connected);

@@ -40,11 +40,11 @@ build_firmware() {
 build_pro_firmware() {
   local sketch_name="HackMan3DControlDeckPro"
   local model="HCD-PRO"
-  local version="1.3.6"
+  local version="1.4.8"
   local firmware_dir="$PROJECT_DIR/firmware/$sketch_name"
   local build_dir="$BUILD_ROOT/$model"
   local output_dir="$OUTPUT_ROOT/$model"
-  local packaged_bin="$PACKAGE_DIR/HackMan3DControlDeck-$model-$version.bin"
+  local packaged_prefix="$PACKAGE_DIR/HackMan3DControlDeck-$model-$version"
 
   "$ARDUINO_CLI" core install esp32:esp32@3.3.10
   "$ARDUINO_CLI" lib install \
@@ -60,14 +60,20 @@ build_pro_firmware() {
     --build-path "$build_dir" \
     --output-dir "$output_dir" \
     "$firmware_dir"
-  cp "$output_dir/$sketch_name.ino.merged.bin" "$packaged_bin"
+  # Keep the persistent SPIFFS icon cache intact when updating HCD Pro.  The
+  # Arduino merged image is padded to the full 8 MB flash size and would erase
+  # the cache on every update, even when only the application changed.
+  cp "$build_dir/$sketch_name.ino.bootloader.bin" "$packaged_prefix-bootloader.bin"
+  cp "$build_dir/$sketch_name.ino.partitions.bin" "$packaged_prefix-partitions.bin"
+  cp "$build_dir/boot_app0.bin" "$packaged_prefix-boot_app0.bin"
+  cp "$build_dir/$sketch_name.ino.bin" "$packaged_prefix-app.bin"
   local esptool_source="$HOME/Library/Arduino15/packages/esp32/tools/esptool_py/5.3.0/esptool"
   local esptool_target="$SCRIPT_DIR/src/hackman_control_deck/assets/tools/macos/esptool"
   if [[ -x "$esptool_source" ]]; then
     cp "$esptool_source" "$esptool_target"
     chmod +x "$esptool_target"
   fi
-  echo "Firmware ready: $packaged_bin"
+  echo "Firmware ready: $packaged_prefix-{bootloader,partitions,boot_app0,app}.bin"
 }
 
 build_c3_test_firmware() {
@@ -90,7 +96,28 @@ build_c3_test_firmware() {
   echo "Firmware ready: $packaged_bin"
 }
 
+build_knob_firmware() {
+  local sketch_name="HackMan3DKnobDeck"
+  local model="HCD-KNOB"
+  local version="0.1.0"
+  local firmware_dir="$PROJECT_DIR/firmware/$sketch_name"
+  local build_dir="$BUILD_ROOT/$model"
+  local output_dir="$OUTPUT_ROOT/$model"
+  local packaged_bin="$PACKAGE_DIR/HackMan3DControlDeck-$model-$version.bin"
+
+  "$ARDUINO_CLI" core install esp32:esp32@3.3.10
+  mkdir -p "$build_dir" "$output_dir" "$PACKAGE_DIR"
+  "$ARDUINO_CLI" compile \
+    --fqbn 'esp32:esp32:esp32c3:CDCOnBoot=cdc,FlashSize=4M,PartitionScheme=default,FlashMode=dio' \
+    --build-path "$build_dir" \
+    --output-dir "$output_dir" \
+    "$firmware_dir"
+  cp "$output_dir/$sketch_name.ino.merged.bin" "$packaged_bin"
+  echo "Firmware ready: $packaged_bin"
+}
+
 build_firmware "HackMan3DControlDeck" "HCD-BASE" "1.7.1" "HackMan3D Control Deck"
 build_firmware "HackMan3DControlDeckPlus" "HCD-PLUS" "1.1.2" "HackMan3D Control Deck Plus"
 build_c3_test_firmware
+build_knob_firmware
 build_pro_firmware

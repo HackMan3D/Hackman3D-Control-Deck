@@ -5,7 +5,9 @@ import sys
 import time
 import base64
 import json
+import plistlib
 import subprocess
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,7 +42,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QApplication,
     QCheckBox,
-    QColorDialog,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -65,6 +66,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpacerItem,
     QSystemTrayIcon,
+    QTabBar,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -72,6 +74,7 @@ from PySide6.QtWidgets import (
 )
 
 from .action_runner import ActionRunner
+from .knob_overlay import KnobOverlay
 from .app_updater import AppUpdateDownloader, start_installer
 from .anonymous_usage import AnonymousUsageReporter
 from .constants import (
@@ -82,19 +85,21 @@ from .constants import (
     CONTACT_URL,
     KOFI_URL,
     PAYPAL_URL,
+    PRO_ICON_DATA_SIZE,
+    PRO_ICON_DIMENSION,
     RELEASE_CHECK_INTERVAL_SECONDS,
     RELEASE_MANIFEST_URL,
     RELEASES_URL,
     SOCIAL_LINKS,
 )
 from .conflicts import find_action_conflicts
-from .device import HcdDeviceManager
+from .device import MultiHcdDeviceManager
 from .device_preview import DevicePreview
 from .diagnostics_dialog import DiagnosticsDialog
 from .first_run_dialog import FirstRunDialog
 from .community_profiles_dialog import CommunityProfilesDialog
 from .key_combinations_dialog import KeyCombinationsEditor
-from .firmware_dialog import FirmwareDialog
+from .firmware_dialog import FirmwareDialog, firmware_display_name
 from .firmware_updater import (
     FirmwareUpdater,
     firmware_target,
@@ -116,6 +121,11 @@ from .supporter import SupporterClient, SupporterStatus
 from .slim_announcement_dialog import SlimAnnouncementDialog
 from .startup_integration import is_start_at_login_enabled, set_start_at_login
 from .translations import LANGUAGES, translate
+
+
+POST_FLASH_DEVICE_START_DELAY_MS = 350
+POST_FLASH_PROBE_RETRY_DELAYS_MS = (1_800, 3_600, 6_500)
+PRO_INITIAL_SYNC_DELAY_MS = 100
 
 
 PRO_COLOR_PRESETS = {
@@ -187,6 +197,26 @@ PRO_COLOR_PRESETS = {
         "key": "#FFFFFF",
         "border": "#565656",
         "header": "#111111",
+        "led": "#FF3B30",
+    },
+}
+
+# The physical Pro display deliberately exposes only three simple choices.
+# ``auto`` is resolved by the desktop app because the ESP32 cannot know which
+# appearance the connected Mac, Windows PC or Linux desktop is using.
+PRO_THEME_COLORS = {
+    "dark": {
+        "screen": "#090B0E",
+        "key": "#171A20",
+        "border": "#343942",
+        "header": "#F5F7FA",
+        "led": "#FF453A",
+    },
+    "light": {
+        "screen": "#F2F3F5",
+        "key": "#FFFFFF",
+        "border": "#C8CDD4",
+        "header": "#16181D",
         "led": "#FF3B30",
     },
 }
@@ -309,7 +339,16 @@ class MainWindow(QMainWindow):
         self._file_icon_provider = QFileIconProvider()
         self._application_icon_sources: dict[str, str] = {}
         self._runner = ActionRunner(self)
-        self._device = HcdDeviceManager(self)
+        self._device = MultiHcdDeviceManager(self)
+        self._knob_overlay = KnobOverlay()
+        self._knob_overlay.dismissed.connect(self._knob_overlay_dismissed)
+        self._knob_pressed_at = 0.0
+        self._knob_long_press_consumed = False
+        self._knob_long_press_timer = QTimer(self)
+        self._knob_long_press_timer.setSingleShot(True)
+        self._knob_long_press_timer.setInterval(650)
+        self._knob_long_press_timer.timeout.connect(self._knob_long_press_reached)
+        self._last_knob_turn_at = 0.0
         self._firmware_updater = FirmwareUpdater(self)
         self._firmware_dialog: FirmwareDialog | None = None
         self._firmware_update_message: QMessageBox | None = None
@@ -317,6 +356,11 @@ class MainWindow(QMainWindow):
         self._diagnostics_dialog: DiagnosticsDialog | None = None
         self._first_run_dialog: FirstRunDialog | None = None
         self._slim_announcement_dialog: SlimAnnouncementDialog | None = None
+        # Do not let automatic update prompts overlap the foreground startup
+        # dialogs. The flag is released only after the complete startup notice
+        # sequence has returned to the event loop.
+        self._startup_notices_complete = False
+        self._startup_update_sequence_pending = False
         self._background_mode_active = False
         self._ignore_dock_activation_until = 0.0
         self._allow_exit = False
@@ -355,22 +399,31 @@ class MainWindow(QMainWindow):
             0,
             min(2000, self._settings.value("device/feedbackHoldMs", 120, type=int)),
         )
-        self._pro_icon_size = max(0, min(3, self._settings.value("pro/iconSize", 1, type=int)))
+        stored_pro_icon_size = max(
+            0,
+            min(3, self._settings.value("pro/iconSize", 1, type=int)),
+        )
+        if not self._settings.value("pro/iconSizeThreeModesMigrated", False, type=bool):
+            # The former four-step selector used its upper choices for today's
+            # native-size artwork. Preserve that result as the new Medium mode.
+            self._pro_icon_size = 0 if stored_pro_icon_size == 0 else 1
+            self._settings.setValue("pro/iconSize", self._pro_icon_size)
+            self._settings.setValue("pro/iconSizeThreeModesMigrated", True)
+        else:
+            self._pro_icon_size = max(0, min(2, stored_pro_icon_size))
         self._pro_icon_shape = self._settings.value("pro/iconShape", "original", type=str)
         if self._pro_icon_shape not in {"original", "macos", "windows"}:
             self._pro_icon_shape = "original"
         # HCD Pro uses icons only. Text labels caused unnecessary full-screen
         # redraws on the RGB panel and made the 7x4 layout less readable.
         self._settings.remove("pro/showLabels")
-        self._pro_theme = 0
-        self._settings.remove("pro/theme")
-        self._pro_colors = {
-            name: self._normalized_color(
-                self._settings.value(f"pro/color/{name}", default, type=str),
-                default,
-            )
-            for name, default in PRO_COLOR_PRESETS["classic"].items()
-        }
+        self._pro_theme_mode = self._settings.value(
+            "pro/themeMode", "auto", type=str
+        )
+        if self._pro_theme_mode not in {"auto", "dark", "light"}:
+            self._pro_theme_mode = "auto"
+        self._pro_theme = self._effective_pro_theme()
+        self._pro_colors = self._effective_pro_colors()
         self._pro_slider_mode = self._settings.value("pro/sliderMode", "volume", type=str)
         if self._pro_slider_mode not in {"off", "volume", "brightness"}:
             self._pro_slider_mode = "volume"
@@ -445,6 +498,8 @@ class MainWindow(QMainWindow):
         self._has_activity = False
         self._loading_action = False
         self._last_pro_layout_fingerprint = ""
+        self._pro_icon_payload_cache_fingerprint = ""
+        self._pro_icon_payload_cache: dict[str, bytes] = {}
         self._action_save_timer = QTimer(self)
         self._action_save_timer.setSingleShot(True)
         self._action_save_timer.setInterval(450)
@@ -453,6 +508,14 @@ class MainWindow(QMainWindow):
         self._pro_sync_timer.setSingleShot(True)
         self._pro_sync_timer.setInterval(700)
         self._pro_sync_timer.timeout.connect(self._sync_pro_labels)
+        try:
+            QGuiApplication.styleHints().colorSchemeChanged.connect(
+                self._on_system_color_scheme_changed
+            )
+        except (AttributeError, RuntimeError):
+            # Older Qt builds do not expose live colour-scheme changes. The
+            # current system appearance is still resolved when the app starts.
+            pass
         self._custom_icon_data = ""
         self._icon_source = ""
         self._long_icon_data = ""
@@ -478,13 +541,13 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._device_preview.set_pro_second_fader(self._pro_second_fader)
         self._device_preview.set_pro_colors(self._pro_colors)
+        self._device_preview.set_pro_icon_size(self._pro_icon_size)
         self._resize_for_screen()
         self._build_tray()
         self._connect_signals()
         self._reload_profile_list()
         self._device.start()
         self._apply_language()
-        QTimer.singleShot(1_500, self._check_release_feed_if_due)
         self._release_feed_timer.start()
 
     def _resize_for_screen(self) -> None:
@@ -521,6 +584,8 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(12, 12, 12, 10)
         root_layout.setSpacing(10)
         root_layout.addWidget(self._build_top_bar())
+        self._device_tabs_frame = self._build_device_tabs()
+        root_layout.addWidget(self._device_tabs_frame)
         self._support_banner = self._build_support_banner()
         root_layout.addWidget(self._support_banner)
         self._roadmap_banner = self._build_roadmap()
@@ -585,6 +650,25 @@ class MainWindow(QMainWindow):
             self._background_button = QPushButton("Run in background")
             self._background_button.clicked.connect(self._send_to_background)
             layout.addWidget(self._background_button)
+        return frame
+
+    def _build_device_tabs(self) -> QWidget:
+        frame = QFrame(objectName="deviceTabsFrame")
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(12, 7, 12, 7)
+        layout.setSpacing(10)
+        label = QLabel("Decks connectés", objectName="deviceTabsLabel")
+        layout.addWidget(label)
+        self._device_tabs = QTabBar(objectName="deviceTabs")
+        self._device_tabs.setDocumentMode(True)
+        self._device_tabs.setDrawBase(False)
+        self._device_tabs.setExpanding(False)
+        self._device_tabs.setUsesScrollButtons(True)
+        self._device_tabs.setElideMode(Qt.ElideRight)
+        self._device_tabs.setToolTip("Choisissez le Control Deck à configurer")
+        self._device_tabs.currentChanged.connect(self._select_connected_device)
+        layout.addWidget(self._device_tabs, 1)
+        frame.setVisible(False)
         return frame
 
     def _build_social_links(self) -> QWidget:
@@ -835,6 +919,7 @@ class MainWindow(QMainWindow):
         self._device_preview.control_selected.connect(self._select)
         self._device_preview.long_press_control_selected.connect(self._select_long_press)
         self._device_preview.application_dropped.connect(self._application_dropped)
+        self._device_preview.add_control_requested.connect(self._add_knob_action)
         self._control_buttons = self._device_preview.buttons
         layout.addWidget(self._device_preview, 1)
         reset_row = QHBoxLayout()
@@ -1037,9 +1122,10 @@ class MainWindow(QMainWindow):
         self._profile_list.currentTextChanged.connect(self._load_profile)
         self._device.connection_changed.connect(self._connection_changed)
         self._device.status_changed.connect(self.statusBar().showMessage)
-        self._device.event_received.connect(self._device_event)
+        self._device.device_event_received.connect(self._multi_device_event)
         self._device.info_received.connect(self._device_info)
         self._device.heartbeat_changed.connect(self._heartbeat_changed)
+        self._device.devices_changed.connect(self._connected_devices_changed)
         self._runner.action_failed.connect(self._action_error)
         self._firmware_updater.status_changed.connect(self._firmware_status_changed)
         self._firmware_updater.progress_changed.connect(self._firmware_progress_changed)
@@ -1181,9 +1267,26 @@ class MainWindow(QMainWindow):
         self._refresh_conflicts()
 
     def _check_release_feed_if_due(self) -> None:
-        if not RELEASE_MANIFEST_URL:
+        if not self._startup_notices_complete or not RELEASE_MANIFEST_URL:
             return
         self._start_release_check(manual=False)
+
+    def _begin_startup_update_sequence(self) -> None:
+        if not self._startup_update_sequence_pending:
+            return
+        if not RELEASE_MANIFEST_URL:
+            self._complete_startup_update_sequence()
+            return
+        if self._release_feed.is_busy:
+            QTimer.singleShot(500, self._begin_startup_update_sequence)
+            return
+        self._start_release_check(manual=False)
+
+    def _complete_startup_update_sequence(self) -> None:
+        if not self._startup_update_sequence_pending:
+            return
+        self._startup_update_sequence_pending = False
+        QTimer.singleShot(250, self._offer_firmware_update)
 
     def _check_release_feed_manually(self) -> None:
         if not RELEASE_MANIFEST_URL:
@@ -1224,12 +1327,14 @@ class MainWindow(QMainWindow):
                 message.setStandardButtons(QMessageBox.Ok)
                 message.button(QMessageBox.Ok).setText(self._text("ok"))
                 message.exec()
+            self._complete_startup_update_sequence()
             return
 
         self.statusBar().showMessage(
             self._text("app_update_available_short", version=data.latest_version)
         )
         if not manual and self._release_prompted_for == data.latest_version:
+            self._complete_startup_update_sequence()
             return
         self._release_prompted_for = data.latest_version
         self._settings.setValue("updates/promptedVersion", data.latest_version)
@@ -1253,6 +1358,7 @@ class MainWindow(QMainWindow):
         message.exec()
         if message.clickedButton() is download_button and data.download_url:
             self._download_app_update(data.download_url, data.download_sha256)
+        self._complete_startup_update_sequence()
 
     def _download_app_update(self, url: str, checksum: str) -> None:
         if self._app_update_downloader.is_busy:
@@ -1316,6 +1422,7 @@ class MainWindow(QMainWindow):
         manual = self._manual_release_check
         self._manual_release_check = False
         self._updates_button.setEnabled(True)
+        self._complete_startup_update_sequence()
         if not manual:
             return
         self.statusBar().showMessage(self._text("update_check_failed"), 5_000)
@@ -1406,8 +1513,23 @@ class MainWindow(QMainWindow):
     def _continue_startup_notices(self) -> None:
         if self._settings.value("onboarding/completed", False, type=bool):
             self.show_usage_reminder()
+            self._finish_startup_notices()
         else:
             self.show_first_run_assistant()
+
+    def _finish_startup_notices(self) -> None:
+        if self._startup_notices_complete:
+            return
+        self._startup_notices_complete = True
+        # Give the last startup window time to disappear before displaying a
+        # possible update prompt. Application and firmware checks are then
+        # serialized so their dialogs cannot overlap each other either.
+        self._startup_update_sequence_pending = True
+        QTimer.singleShot(250, self._begin_startup_update_sequence)
+
+    def _finish_first_run_startup(self) -> None:
+        self.show_usage_reminder()
+        self._finish_startup_notices()
 
     def _open_supporter_manager(self) -> None:
         if self._supporter_active:
@@ -1533,6 +1655,8 @@ class MainWindow(QMainWindow):
         if not name:
             return
         self._profile = self._store.load(name)
+        if self._store.model_identifier == "HCD-KNOB":
+            self._device_preview.set_model("HCD-KNOB", self._knob_action_count(), 0)
         if hasattr(self, "_key_combinations_editor"):
             self._key_combinations_editor.set_context(
                 self._profile,
@@ -1540,7 +1664,10 @@ class MainWindow(QMainWindow):
             )
         self._profile_name.setText(self._profile.name)
         self._refresh_control_labels()
-        self._schedule_pro_sync(force=True)
+        # Loading a profile can happen merely because another connected deck
+        # was selected. The fingerprint check decides whether the Pro display
+        # really needs an upload.
+        self._schedule_pro_sync()
         if self._selection:
             self._show_action(self._selection)
         self._refresh_website_icons()
@@ -1741,12 +1868,31 @@ class MainWindow(QMainWindow):
         return self._profile.keys[identifier]
 
     def _current_key_count(self) -> int:
+        if self._store.model_identifier == "HCD-KNOB":
+            return self._knob_action_count()
         if self._device_info_data is not None:
             return self._device_info_data.key_count
-        return {"HCD-C3-TEST": 9, "HCD-PLUS": 12, "HCD-PRO": 28}.get(
+        return {"HCD-C3-TEST": 9, "HCD-KNOB": 9, "HCD-PLUS": 12, "HCD-PRO": 28}.get(
             self._store.model_identifier,
             9,
         )
+
+    def _knob_action_count(self) -> int:
+        identifiers = [int(key) for key in self._profile.keys if key.isdigit()]
+        return max(9, max(identifiers, default=0))
+
+    def _add_knob_action(self) -> None:
+        if self._store.model_identifier != "HCD-KNOB":
+            return
+        identifier = str(self._knob_action_count() + 1)
+        self._profile.keys[identifier] = Action(label=f"Action {identifier}")
+        self._store.save(self._profile)
+        self._device_preview.set_model("HCD-KNOB", int(identifier), 0)
+        self._reset_keys_button.setText(
+            self._text("reset_visible_controls", count=len(self._control_buttons))
+        )
+        self._refresh_control_labels()
+        self._select(identifier)
 
     def _show_action(self, identifier: str) -> None:
         action = self._action_for(identifier)
@@ -2015,8 +2161,14 @@ class MainWindow(QMainWindow):
 
     def _refresh_control_labels(self) -> None:
         long_press_icons: dict[str, QIcon] = {}
+        knob_visible_controls: set[str] = set()
         for identifier, button in self._control_buttons.items():
             action = self._action_for(identifier)
+            if (
+                self._device_model_identifier == "HCD-KNOB"
+                and (action.type != "none" or action.label.startswith("Action "))
+            ):
+                knob_visible_controls.add(identifier)
             full_label = action.label or f"Key {identifier}"
             button.setText(self._preview_label(full_label))
             button.setIcon(self._action_icon(action))
@@ -2034,12 +2186,37 @@ class MainWindow(QMainWindow):
             long_press_icons,
             self._text("long_press"),
         )
+        if self._device_model_identifier == "HCD-KNOB":
+            self._device_preview.set_knob_visible_controls(knob_visible_controls)
         self._refresh_conflicts()
 
-    def _schedule_pro_sync(self, force: bool = False) -> None:
+    def _schedule_pro_sync(
+        self,
+        force: bool = False,
+        delay_ms: int | None = None,
+    ) -> None:
         if force:
             self._last_pro_layout_fingerprint = ""
-        self._pro_sync_timer.start()
+        if delay_ms is None:
+            self._pro_sync_timer.start()
+        else:
+            self._pro_sync_timer.start(max(0, int(delay_ms)))
+
+    def _sync_pro_appearance(self, *, force: bool = False) -> bool:
+        """Send only the Pro settings that are applied directly in RAM."""
+
+        info = self._device_info_data
+        if info is None or info.model_identifier != "HCD-PRO":
+            return False
+        return self._device.set_pro_appearance(
+            self._pro_icon_size,
+            False,
+            self._pro_theme,
+            self._pro_second_fader,
+            self._pro_slider_mode,
+            self._pro_colors,
+            force=force,
+        )
 
     def _sync_pro_labels(self) -> None:
         info = self._device_info_data
@@ -2048,41 +2225,14 @@ class MainWindow(QMainWindow):
         if self._device.pro_sync_busy:
             self._pro_sync_timer.start()
             return
-        fingerprint = repr(
-            (
-                self._profile.name,
-                self._pro_icon_size,
-                self._pro_icon_shape,
-                tuple(sorted(self._pro_colors.items())),
-                self._pro_second_fader,
-                self._pro_slider_mode,
-                tuple(
-                    (
-                        index,
-                        action.type,
-                        action.value,
-                        action.label,
-                        action.icon_data,
-                        action.icon_source,
-                    )
-                    for index in range(1, info.key_count + 1)
-                    for action in (self._action_for(str(index)),)
-                ),
-            )
-        )
+        fingerprint = self._pro_layout_fingerprint()
         if fingerprint == self._last_pro_layout_fingerprint:
             return
         labels = {
             str(index): self._action_for(str(index)).label or f"Key {index}"
             for index in range(1, info.key_count + 1)
         }
-        icons: dict[str, bytes] = {}
-        for index in range(1, info.key_count + 1):
-            identifier = str(index)
-            action = self._action_for(identifier)
-            icon = self._action_icon(action)
-            if not icon.isNull():
-                icons[identifier] = self._pro_icon_data(icon)
+        icons = self._pro_icon_payloads(fingerprint)
         accepted = self._device.set_pro_layout(
             labels,
             icons,
@@ -2098,25 +2248,100 @@ class MainWindow(QMainWindow):
         elif self._device.is_connected:
             self._pro_sync_timer.start()
 
+    def _pro_layout_fingerprint(self) -> str:
+        info = self._device_info_data
+        if info is None or info.model_identifier != "HCD-PRO":
+            return ""
+        return repr(
+            (
+                self._profile.name,
+                self._pro_icon_shape,
+                tuple(
+                    (
+                        index,
+                        action.type,
+                        action.value,
+                        action.label,
+                        action.icon_data,
+                        action.icon_source,
+                    )
+                    for index in range(1, info.key_count + 1)
+                    for action in (self._action_for(str(index)),)
+                ),
+            )
+        )
+
+    def _pro_icon_cache_matches(self, info: DeviceInfo) -> bool:
+        if not info.icon_signatures or len(info.icon_signatures) < info.key_count:
+            return False
+        icons = self._pro_icon_payloads()
+        expected: list[int] = []
+        for index in range(1, info.key_count + 1):
+            data = icons.get(str(index), b"")
+            expected.append(zlib.crc32(data) if data else 0)
+        return tuple(expected) == tuple(info.icon_signatures[: info.key_count])
+
+    def _pro_icon_payloads(self, fingerprint: str | None = None) -> dict[str, bytes]:
+        """Render each Pro icon at most once for one complete layout.
+
+        Device discovery first compares the local CRCs with the ESP32 cache.
+        When one icon differs, the following upload uses the exact same RGB565
+        payloads instead of rendering all 28 icons a second time on the UI
+        thread.
+        """
+        if fingerprint is None:
+            fingerprint = self._pro_layout_fingerprint()
+        if fingerprint == self._pro_icon_payload_cache_fingerprint:
+            return self._pro_icon_payload_cache
+        info = self._device_info_data
+        icons: dict[str, bytes] = {}
+        if info is not None and info.model_identifier == "HCD-PRO":
+            for index in range(1, info.key_count + 1):
+                identifier = str(index)
+                icon = self._action_icon(self._action_for(identifier))
+                if not icon.isNull():
+                    icons[identifier] = self._pro_icon_data(icon)
+        self._pro_icon_payload_cache_fingerprint = fingerprint
+        self._pro_icon_payload_cache = icons
+        return icons
+
     def _pro_icon_data(self, icon: QIcon) -> bytes:
-        image = QImage(64, 64, QImage.Format.Format_RGB32)
-        image.fill(QColor(self._pro_colors["key"]))
-        source = icon.pixmap(QSize(128, 128)).toImage()
+        image = QImage(
+            PRO_ICON_DIMENSION,
+            PRO_ICON_DIMENSION,
+            QImage.Format.Format_ARGB32,
+        )
+        image.fill(Qt.GlobalColor.transparent)
+        # Ask Qt for a substantially larger source first.  macOS .icns,
+        # Windows .ico and SVG system artwork can then contribute their best
+        # available representation before one smooth reduction to the exact
+        # native size expected by the Pro display.
+        source = icon.pixmap(QSize(256, 256)).toImage()
         source.setDevicePixelRatio(1.0)
         source = source.scaled(
-            QSize(58, 58),
+            QSize(PRO_ICON_DIMENSION, PRO_ICON_DIMENSION),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
         painter = QPainter(image)
-        painter.drawImage((64 - source.width()) // 2, (64 - source.height()) // 2, source)
+        painter.drawImage(
+            (PRO_ICON_DIMENSION - source.width()) // 2,
+            (PRO_ICON_DIMENSION - source.height()) // 2,
+            source,
+        )
         painter.end()
 
-        # Qt performs the RGB565 conversion in native code. The previous
-        # per-pixel Python loop was especially expensive on packaged Windows
-        # builds and briefly froze the whole editor for a complete Pro layout.
+        # LVGL's RGB565A8 file format stores the complete RGB565 plane first,
+        # followed by an 8-bit alpha plane.  Keeping the icon transparent here
+        # removes the opaque square that used to be baked with the current key
+        # colour, while still letting Qt do both conversions in native code.
         rgb565 = image.convertToFormat(QImage.Format.Format_RGB16)
-        return bytes(rgb565.constBits()[: rgb565.sizeInBytes()])
+        alpha8 = image.convertToFormat(QImage.Format.Format_Alpha8)
+        payload = bytes(rgb565.constBits()[: rgb565.sizeInBytes()]) + bytes(
+            alpha8.constBits()[: alpha8.sizeInBytes()]
+        )
+        assert len(payload) == PRO_ICON_DATA_SIZE
+        return payload
 
     def _refresh_conflicts(self) -> None:
         conflicts = find_action_conflicts(self._profile, self._control_buttons.keys())
@@ -2443,15 +2668,66 @@ class MainWindow(QMainWindow):
         # resolver could block the interface for up to twelve seconds when an
         # application was assigned to a key.
         icon_path = path
-        icon = self._file_icon_provider.icon(QFileInfo(str(icon_path)))
+        # QFileIconProvider may return the small Finder thumbnail for a macOS
+        # application bundle.  Read the bundle's real .icns artwork first so
+        # the HCD Pro reduction starts from the 512/1024 px representation
+        # instead of enlarging a 32/64 px thumbnail.
+        native_macos_icon = (
+            self._macos_bundle_icon_path(path)
+            if sys.platform == "darwin" and path.suffix.casefold() == ".app"
+            else None
+        )
+        icon = QIcon(str(native_macos_icon)) if native_macos_icon else QIcon()
+        if icon.isNull():
+            icon = self._file_icon_provider.icon(QFileInfo(str(icon_path)))
         if icon.isNull() and icon_path != path:
             icon = self._file_icon_provider.icon(QFileInfo(str(path)))
-        if sys.platform == "win32":
-            icon = self._trimmed_icon(icon)
-        elif sys.platform.startswith("linux") and path.suffix.casefold() == ".desktop":
+        if sys.platform.startswith("linux") and path.suffix.casefold() == ".desktop":
             icon = self._linux_desktop_icon(path) or icon
+        # Native application artwork does not use a consistent transparent
+        # margin: one .icns/.ico may fill its canvas while another occupies
+        # barely half of it.  Normalize only application icons here so they
+        # have the same visual footprint on both the desktop preview and the
+        # Pro display.  Website and system icons keep their deliberate safe
+        # margins from _padded_icon().
+        icon = MainWindow._trimmed_icon(icon)
         self._application_icon_cache[value] = icon
         return icon
+
+    @staticmethod
+    def _macos_bundle_icon_path(path: Path) -> Path | None:
+        """Return the highest-quality icon file declared by a macOS bundle."""
+        info_path = path / "Contents" / "Info.plist"
+        resources = path / "Contents" / "Resources"
+        try:
+            info = plistlib.loads(info_path.read_bytes())
+        except (OSError, plistlib.InvalidFileException, ValueError, TypeError):
+            return None
+
+        names: list[str] = []
+
+        def add_name(value: object) -> None:
+            if isinstance(value, str) and value.strip():
+                names.append(value.strip())
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    add_name(item)
+
+        add_name(info.get("CFBundleIconFile"))
+        add_name(info.get("CFBundleIconFiles"))
+        icons = info.get("CFBundleIcons")
+        if isinstance(icons, dict):
+            primary = icons.get("CFBundlePrimaryIcon")
+            if isinstance(primary, dict):
+                add_name(primary.get("CFBundleIconFiles"))
+
+        for name in names:
+            candidate = resources / name
+            candidates = (candidate,) if candidate.suffix else (candidate.with_suffix(".icns"), candidate)
+            for resolved in candidates:
+                if resolved.is_file():
+                    return resolved
+        return None
 
     @staticmethod
     def _linux_desktop_icon(path: Path) -> QIcon | None:
@@ -2469,11 +2745,14 @@ class MainWindow(QMainWindow):
         return None if icon.isNull() else icon
 
     @staticmethod
-    def _trimmed_icon(icon: QIcon) -> QIcon:
-        if icon.isNull():
-            return icon
-        canvas_size = 256
-        image = icon.pixmap(QSize(canvas_size, canvas_size)).toImage()
+    def _normalized_icon_image(
+        image: QImage,
+        canvas_size: int = 256,
+        fill_ratio: float = 0.9,
+    ) -> QImage:
+        """Center visible artwork at one predictable visual footprint."""
+        if image.isNull():
+            return image
         image.setDevicePixelRatio(1.0)
         left = image.width()
         top = image.height()
@@ -2487,15 +2766,15 @@ class MainWindow(QMainWindow):
                     right = max(right, x)
                     bottom = max(bottom, y)
         if right < left or bottom < top:
-            return icon
+            return image
         visible = image.copy(left, top, right - left + 1, bottom - top + 1)
-        content_size = round(canvas_size * 0.9)
+        content_size = max(1, round(canvas_size * fill_ratio))
         visible = visible.scaled(
             QSize(content_size, content_size),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        canvas = QPixmap(canvas_size, canvas_size)
+        canvas = QImage(canvas_size, canvas_size, QImage.Format.Format_ARGB32)
         canvas.fill(Qt.GlobalColor.transparent)
         painter = QPainter(canvas)
         painter.drawImage(
@@ -2504,12 +2783,84 @@ class MainWindow(QMainWindow):
             visible,
         )
         painter.end()
-        return QIcon(canvas)
+        return canvas
 
     @staticmethod
-    def _system_icon(value: str) -> QIcon:
+    def _trimmed_icon(icon: QIcon) -> QIcon:
+        if icon.isNull():
+            return icon
+        canvas_size = 256
+        image = icon.pixmap(QSize(canvas_size, canvas_size)).toImage()
+        normalized = MainWindow._normalized_icon_image(image, canvas_size)
+        return QIcon(QPixmap.fromImage(normalized))
+
+    @staticmethod
+    def _tinted_icon(icon: QIcon, color: str) -> QIcon:
+        """Recolour a monochrome icon while preserving its antialiased alpha."""
+        if icon.isNull():
+            return icon
+        canvas_size = 256
+        # On Retina macOS, QIcon may return a 512-pixel pixmap for a requested
+        # logical size of 256. Merely resetting its DPR makes it a logical
+        # 512-pixel image and drawing it on a 256-pixel canvas keeps only the
+        # upper-left quarter. Normalize it before tinting so system glyphs are
+        # never cropped in either the desktop preview or the Pro payload.
+        source = icon.pixmap(QSize(canvas_size, canvas_size)).toImage()
+        source.setDevicePixelRatio(1.0)
+        source = source.scaled(
+            QSize(canvas_size, canvas_size),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        canvas = QPixmap(canvas_size, canvas_size)
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        painter.drawImage(
+            (canvas_size - source.width()) // 2,
+            (canvas_size - source.height()) // 2,
+            source,
+        )
+        painter.setCompositionMode(
+            QPainter.CompositionMode.CompositionMode_SourceIn
+        )
+        painter.fillRect(canvas.rect(), QColor(color))
+        painter.end()
+        return QIcon(canvas)
+
+    def _system_icon(self, value: str) -> QIcon:
         filename = SYSTEM_ICON_FILES.get(value)
-        return QIcon(str(ASSET_DIR / filename)) if filename else QIcon()
+        if not filename:
+            return QIcon()
+        icon = QIcon(str(ASSET_DIR / filename))
+        if icon.isNull():
+            return icon
+        # Keep system glyph payloads independent from the light/dark theme so
+        # switching appearance never requires retransmitting them. A dark
+        # outline plus a white centre stays legible on either key colour.
+        canvas_size = 256
+        outline = self._tinted_icon(icon, "#101216").pixmap(
+            QSize(canvas_size, canvas_size)
+        )
+        fill = self._tinted_icon(icon, "#FFFFFF").pixmap(
+            QSize(canvas_size, canvas_size)
+        )
+        canvas = QPixmap(canvas_size, canvas_size)
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        for dx, dy in (
+            (-6, 0),
+            (6, 0),
+            (0, -6),
+            (0, 6),
+            (-4, -4),
+            (4, -4),
+            (-4, 4),
+            (4, 4),
+        ):
+            painter.drawPixmap(dx, dy, outline)
+        painter.drawPixmap(0, 0, fill)
+        painter.end()
+        return QIcon(canvas)
 
     @staticmethod
     def _padded_icon(icon: QIcon, scale: float = 0.78) -> QIcon:
@@ -2608,7 +2959,10 @@ class MainWindow(QMainWindow):
         if icon.isNull() and action.type == "launch":
             icon = self._application_icon(action.value)
         if icon.isNull() and action.type == "system":
-            icon = self._padded_icon(self._system_icon(action.value))
+            # System artwork is a transparent line glyph, not an app tile.
+            # Give it safe margins and do not apply the rounded app-icon mask,
+            # which otherwise clips rays, microphone stems and power arcs.
+            return self._padded_icon(self._system_icon(action.value), 0.72)
         return self._masked_icon(icon)
 
     def _choose_custom_icon(self) -> None:
@@ -2863,11 +3217,67 @@ $result | ConvertTo-Json -Compress
         if path:
             self._set_long_application_value(path)
 
+    def _connected_devices_changed(
+        self, devices: list[tuple[str, DeviceInfo | None]]
+    ) -> None:
+        """Refresh the deck tabs without disturbing the current selection."""
+        active_port = self._device.active_port
+        self._device_tabs.blockSignals(True)
+        while self._device_tabs.count():
+            self._device_tabs.removeTab(0)
+        active_index = -1
+        names_seen: dict[str, int] = {}
+        for index, (port, info) in enumerate(devices):
+            product = info.product if info is not None else self._text("control_deck")
+            model = info.model_identifier if info is not None else ""
+            tab_name = self._device_tab_name(model, product)
+            names_seen[tab_name] = names_seen.get(tab_name, 0) + 1
+            if names_seen[tab_name] > 1:
+                tab_name = f"{tab_name} {names_seen[tab_name]}"
+            tab_index = self._device_tabs.addTab(tab_name)
+            self._device_tabs.setTabData(tab_index, port)
+            self._device_tabs.setTabToolTip(tab_index, f"{product} · {port}")
+            if port == active_port:
+                active_index = index
+        if active_index >= 0:
+            self._device_tabs.setCurrentIndex(active_index)
+        self._device_tabs_frame.setVisible(len(devices) > 1)
+        self._device_tabs.blockSignals(False)
+
+    @staticmethod
+    def _device_tab_name(model: str, product: str) -> str:
+        names = {
+            "HCD-BASE": "HCD Base",
+            "HCD-C3-TEST": "HCD Base Slim",
+            "HCD-PLUS": "HCD Plus",
+            "HCD-PRO": "HCD Pro",
+            "HCD-KNOB": "Knob Deck",
+        }
+        if model in names:
+            return names[model]
+        shortened = product.replace("HackMan3D Control Deck", "HCD").strip()
+        return shortened or "Control Deck"
+
+    def _select_connected_device(self, index: int) -> None:
+        if index < 0:
+            return
+        port = str(self._device_tabs.tabData(index) or "")
+        if port:
+            self._device.select_device(port)
+
+    def _multi_device_event(self, port: str, event: DeviceEvent) -> None:
+        # The deck that was just touched becomes the one shown in the editor.
+        # Selecting it first also guarantees that actions use its own model profile.
+        if port != self._device.active_port:
+            self._device.select_device(port)
+        self._device_event(event)
+
     def _connection_changed(self, connected: bool, port: str) -> None:
         self._connected = connected
         self._connected_port = port
         self._device_preview.set_connection_active(connected)
         if not connected:
+            self._close_knob_menu()
             self._pressed_keys.clear()
             self._chord_candidates.clear()
             self._chord_consumed.clear()
@@ -3001,6 +3411,51 @@ $result | ConvertTo-Json -Compress
         if self._connected:
             self._device.set_feedback_hold_ms(self._feedback_hold_ms)
 
+    @staticmethod
+    def _system_prefers_dark() -> bool:
+        """Return the current desktop appearance on macOS, Windows or Linux."""
+        try:
+            scheme = QGuiApplication.styleHints().colorScheme()
+            if scheme == Qt.ColorScheme.Dark:
+                return True
+            if scheme == Qt.ColorScheme.Light:
+                return False
+        except (AttributeError, RuntimeError):
+            pass
+        return QApplication.palette().window().color().lightness() < 128
+
+    def _resolved_pro_theme_name(self) -> str:
+        if self._pro_theme_mode == "auto":
+            return "dark" if self._system_prefers_dark() else "light"
+        return self._pro_theme_mode
+
+    def _effective_pro_theme(self) -> int:
+        # Protocol values are 1 = dark and 2 = light. Automatic mode is
+        # resolved here because the ESP32 has no access to the host theme.
+        return 1 if self._resolved_pro_theme_name() == "dark" else 2
+
+    def _effective_pro_colors(self) -> dict[str, str]:
+        return dict(PRO_THEME_COLORS[self._resolved_pro_theme_name()])
+
+    def _apply_pro_theme(self, *, force_sync: bool) -> None:
+        next_theme = self._effective_pro_theme()
+        next_colors = self._effective_pro_colors()
+        changed = next_theme != self._pro_theme or next_colors != self._pro_colors
+        self._pro_theme = next_theme
+        self._pro_colors = next_colors
+        self._device_preview.set_pro_colors(self._pro_colors)
+        if changed or force_sync:
+            self._sync_pro_appearance(force=force_sync)
+
+    def _on_system_color_scheme_changed(self, _scheme: object = None) -> None:
+        if self._pro_theme_mode == "auto":
+            self._apply_pro_theme(force_sync=False)
+
+    def _set_pro_theme_mode(self, mode: str) -> None:
+        self._pro_theme_mode = mode if mode in {"auto", "dark", "light"} else "auto"
+        self._settings.setValue("pro/themeMode", self._pro_theme_mode)
+        self._apply_pro_theme(force_sync=True)
+
     def _open_deck_settings(self) -> None:
         is_pro = self._device_model_identifier == "HCD-PRO"
         model = (
@@ -3026,11 +3481,20 @@ $result | ConvertTo-Json -Compress
         form_layout.setContentsMargins(16, 16, 16, 16)
         form_layout.setSpacing(8)
 
+        form_layout.addWidget(QLabel(self._text("display_theme")))
+        theme_mode = QComboBox()
+        theme_mode.addItem(self._text("theme_auto"), "auto")
+        theme_mode.addItem(self._text("theme_dark"), "dark")
+        theme_mode.addItem(self._text("theme_light"), "light")
+        theme_mode.setCurrentIndex(max(0, theme_mode.findData(self._pro_theme_mode)))
+        form_layout.addWidget(theme_mode)
+
         form_layout.addWidget(QLabel(self._text("icon_size")))
         icon_size = QComboBox()
-        for key in ("small", "normal", "large", "extra_large"):
-            icon_size.addItem(self._text(key))
-        icon_size.setCurrentIndex(self._pro_icon_size)
+        icon_size.addItem(self._text("icon_size_large_fill"), 2)
+        icon_size.addItem(self._text("icon_size_medium"), 1)
+        icon_size.addItem(self._text("icon_size_small_labels"), 0)
+        icon_size.setCurrentIndex(max(0, icon_size.findData(self._pro_icon_size)))
         form_layout.addWidget(icon_size)
 
         form_layout.addWidget(QLabel(self._text("icon_shape")))
@@ -3040,81 +3504,6 @@ $result | ConvertTo-Json -Compress
         icon_shape.addItem(self._text("icon_shape_windows"), "windows")
         icon_shape.setCurrentIndex(max(0, icon_shape.findData(self._pro_icon_shape)))
         form_layout.addWidget(icon_shape)
-
-        form_layout.addWidget(QLabel(self._text("color_preset")))
-        color_preset = QComboBox()
-        color_preset.setIconSize(QSize(80, 22))
-        color_preset.setMaxVisibleItems(len(PRO_COLOR_PRESETS) + 1)
-        for preset_name, preset_colors in PRO_COLOR_PRESETS.items():
-            swatch = QPixmap(80, 22)
-            swatch.fill(QColor(preset_colors["screen"]))
-            swatch_painter = QPainter(swatch)
-            segment_width = swatch.width() // 4
-            for segment, color_name in enumerate(("key", "border", "header", "led")):
-                swatch_painter.fillRect(
-                    segment * segment_width,
-                    0,
-                    segment_width,
-                    swatch.height(),
-                    QColor(preset_colors[color_name]),
-                )
-            swatch_painter.end()
-            color_preset.addItem(
-                QIcon(swatch),
-                self._text(f"color_{preset_name}"),
-                preset_name,
-            )
-        color_preset.addItem(self._text("color_custom"), "custom")
-        selected_colors = dict(self._pro_colors)
-        selected_preset = next(
-            (name for name, colors in PRO_COLOR_PRESETS.items() if colors == selected_colors),
-            "custom",
-        )
-        color_preset.setCurrentIndex(color_preset.findData(selected_preset))
-        form_layout.addWidget(color_preset)
-
-        color_buttons: dict[str, QPushButton] = {}
-
-        def refresh_color_buttons() -> None:
-            for name, button in color_buttons.items():
-                color = selected_colors[name]
-                foreground = "#080808" if QColor(color).lightness() > 145 else "#FFFFFF"
-                button.setText(color)
-                button.setStyleSheet(
-                    f"background:{color};color:{foreground};border:1px solid #777777;"
-                )
-
-        def choose_color(name: str) -> None:
-            chosen = QColorDialog.getColor(
-                QColor(selected_colors[name]),
-                dialog,
-                self._text(f"color_{name}"),
-                QColorDialog.ColorDialogOption.ShowAlphaChannel,
-            )
-            if not chosen.isValid():
-                return
-            selected_colors[name] = chosen.name(QColor.NameFormat.HexRgb).upper()
-            color_preset.setCurrentIndex(color_preset.findData("custom"))
-            refresh_color_buttons()
-
-        for name in ("screen", "key", "border", "header", "led"):
-            row = QHBoxLayout()
-            row.addWidget(QLabel(self._text(f"color_{name}")), 1)
-            button = QPushButton()
-            button.setMinimumWidth(120)
-            button.clicked.connect(lambda checked=False, item=name: choose_color(item))
-            color_buttons[name] = button
-            row.addWidget(button)
-            form_layout.addLayout(row)
-
-        def apply_color_preset(index: int) -> None:
-            preset = str(color_preset.itemData(index))
-            if preset in PRO_COLOR_PRESETS:
-                selected_colors.update(PRO_COLOR_PRESETS[preset])
-                refresh_color_buttons()
-
-        color_preset.currentIndexChanged.connect(apply_color_preset)
-        refresh_color_buttons()
 
         form_layout.addWidget(QLabel(self._text("vertical_fader")))
         slider_mode = QComboBox()
@@ -3180,9 +3569,12 @@ $result | ConvertTo-Json -Compress
         if dialog.exec() != QDialog.Accepted:
             return
         if is_pro:
-            self._set_pro_icon_size(icon_size.currentIndex())
+            self._set_pro_theme_mode(str(theme_mode.currentData() or "auto"))
+            selected_icon_size = icon_size.currentData()
+            self._set_pro_icon_size(
+                int(selected_icon_size) if selected_icon_size is not None else 1
+            )
             self._set_pro_icon_shape(str(icon_shape.currentData() or "original"))
-            self._set_pro_colors(selected_colors)
             self._set_pro_slider_mode_value(str(slider_mode.currentData() or "off"))
             self._set_pro_second_fader(second_fader.isChecked())
         self._set_model_led_brightness(
@@ -3197,9 +3589,10 @@ $result | ConvertTo-Json -Compress
         self._set_feedback_hold_ms(feedback_hold.value())
 
     def _set_pro_icon_size(self, index: int) -> None:
-        self._pro_icon_size = max(0, min(3, index))
+        self._pro_icon_size = max(0, min(2, index))
         self._settings.setValue("pro/iconSize", self._pro_icon_size)
-        self._schedule_pro_sync(force=True)
+        self._device_preview.set_pro_icon_size(self._pro_icon_size)
+        self._sync_pro_appearance()
 
     def _set_pro_icon_shape(self, shape: str) -> None:
         self._pro_icon_shape = shape if shape in {"original", "macos", "windows"} else "original"
@@ -3216,12 +3609,12 @@ $result | ConvertTo-Json -Compress
         for name, color in self._pro_colors.items():
             self._settings.setValue(f"pro/color/{name}", color)
         self._device_preview.set_pro_colors(self._pro_colors)
-        self._schedule_pro_sync(force=True)
+        self._sync_pro_appearance()
 
     def _set_pro_slider_mode_value(self, mode: str) -> None:
         self._pro_slider_mode = mode if mode in {"off", "volume", "brightness"} else "off"
         self._settings.setValue("pro/sliderMode", self._pro_slider_mode)
-        self._schedule_pro_sync(force=True)
+        self._sync_pro_appearance()
         QTimer.singleShot(0, self._sync_pro_slider_from_system)
 
     def _set_pro_feedback_brightness(self, percentage: int) -> None:
@@ -3256,7 +3649,7 @@ $result | ConvertTo-Json -Compress
         self._pro_second_fader = bool(enabled)
         self._settings.setValue("pro/secondFader", self._pro_second_fader)
         self._device_preview.set_pro_second_fader(self._pro_second_fader)
-        self._schedule_pro_sync(force=True)
+        self._sync_pro_appearance()
         QTimer.singleShot(0, self._sync_pro_slider_from_system)
 
     def _apply_pro_slider_value(self) -> None:
@@ -3379,9 +3772,14 @@ $result | ConvertTo-Json -Compress
             self._device.set_led_brightness(brightness["connection"], brightness["feedback"])
         self._profile.ensure_controls(info.key_count, info.potentiometer_count)
         self._store.save(self._profile)
+        preview_key_count = (
+            self._knob_action_count()
+            if info.model_identifier == "HCD-KNOB"
+            else info.key_count
+        )
         self._device_preview.set_model(
             info.model_identifier,
-            info.key_count,
+            preview_key_count,
             info.potentiometer_count,
         )
         self._device_title.setText(display_product)
@@ -3393,8 +3791,22 @@ $result | ConvertTo-Json -Compress
         if firmware_update_available(info.firmware_version, info.model_identifier):
             self._pro_sync_timer.stop()
             self._last_pro_layout_fingerprint = ""
+        elif info.model_identifier == "HCD-PRO":
+            # Theme, colours, scale and faders are RAM-only state. Restore them
+            # immediately without entering DISPLAY UPDATE or rendering icons.
+            self._sync_pro_appearance(force=True)
+            if self._pro_icon_cache_matches(info):
+                self._last_pro_layout_fingerprint = self._pro_layout_fingerprint()
+                # This is idempotent and also releases a stale overlay if the
+                # previous desktop session disappeared during a transfer.
+                self._device.finish_pro_display_sync()
+            else:
+                # The icon payloads were already rendered by the cache check;
+                # start the initial transfer almost immediately. Keep the
+                # normal 700 ms debounce for user edits and profile changes.
+                self._schedule_pro_sync(force=True, delay_ms=PRO_INITIAL_SYNC_DELAY_MS)
         else:
-            self._schedule_pro_sync(force=True)
+            self._schedule_pro_sync()
         self._reset_keys_button.setText(
             self._text("reset_visible_controls", count=len(self._control_buttons))
         )
@@ -3418,7 +3830,8 @@ $result | ConvertTo-Json -Compress
     def _offer_firmware_update(self) -> None:
         info = self._device_info_data
         if (
-            info is None
+            not self._startup_notices_complete
+            or info is None
             or not self._connected_port
             or self._firmware_updater.is_busy
             or self._firmware_dialog is not None
@@ -3451,7 +3864,10 @@ $result | ConvertTo-Json -Compress
         try:
             message.exec()
             if message.clickedButton() is update_button:
-                self._open_firmware_manager()
+                # Return to the event loop before opening another modal
+                # window; opening it directly here can visually merge both
+                # dialogs on macOS.
+                QTimer.singleShot(0, self._open_firmware_manager)
         finally:
             self._firmware_update_message = None
 
@@ -3505,7 +3921,7 @@ $result | ConvertTo-Json -Compress
         if dialog.start_at_login.isChecked() != self._start_at_login_checkbox.isChecked():
             self._start_at_login_checkbox.setChecked(dialog.start_at_login.isChecked())
         self._first_run_dialog = None
-        QTimer.singleShot(350, self.show_usage_reminder)
+        QTimer.singleShot(350, self._finish_first_run_startup)
 
     def _diagnostics_closed(self, result: int) -> None:
         del result
@@ -3571,12 +3987,12 @@ $result | ConvertTo-Json -Compress
         message.setText(
             self._text(
                 "new_esp32_c3_test_warning"
-                if model_identifier == "HCD-C3-TEST"
+                if model_identifier in {"HCD-C3-TEST", "HCD-KNOB"}
                 else "new_esp32_firmware_warning"
                 if model_identifier == "HCD-PRO"
                 else "new_model_firmware_warning",
                 port=port,
-                model=model_identifier,
+                model=firmware_display_name(model_identifier),
             )
             if new_device
             else self._text("firmware_update_warning")
@@ -3649,9 +4065,56 @@ $result | ConvertTo-Json -Compress
             self._system_level_timer.start()
         self._update_usb_port_controls()
         if not self._usb_connection_paused:
-            QTimer.singleShot(1800, self._device.start)
+            self._schedule_post_flash_device_reconnect()
+
+    def _schedule_post_flash_device_reconnect(self) -> None:
+        # Begin scanning as soon as esptool releases USB. The serial manager
+        # now retries the harmless PING/INFO handshake while the ESP32 display
+        # and icon cache are still starting, so the previous 1.8 s blind wait
+        # is no longer needed. Later retries preserve the slow-boot fallback.
+        QTimer.singleShot(POST_FLASH_DEVICE_START_DELAY_MS, self._device.start)
+        for delay_ms in POST_FLASH_PROBE_RETRY_DELAYS_MS:
+            QTimer.singleShot(delay_ms, self._device.retry_failed_probes)
 
     def _device_event(self, event: DeviceEvent) -> None:
+        if self._device_model_identifier == "HCD-KNOB":
+            if event.kind == EventKind.ENCODER:
+                if self._knob_overlay.isVisible():
+                    now = time.monotonic()
+                    elapsed = now - self._last_knob_turn_at if self._last_knob_turn_at else 1.0
+                    self._last_knob_turn_at = now
+                    acceleration = 3 if elapsed < 0.065 else 2 if elapsed < 0.14 else 1
+                    # Clockwise rotation moves the carousel visually to the left;
+                    # counter-clockwise rotation moves it to the right.
+                    direction = -acceleration if event.state == "LEFT" else acceleration
+                    self._knob_overlay.step(direction)
+                    current = self._knob_overlay.current()
+                    if current is not None:
+                        self._settings.setValue("knob/lastSelection", current[0])
+                return
+            if event.kind == EventKind.POTENTIOMETER_BUTTON and event.control_id == 1:
+                now = time.monotonic()
+                if event.state == "DOWN":
+                    self._knob_pressed_at = now
+                    self._knob_long_press_consumed = False
+                    self._knob_long_press_timer.start()
+                    if self._knob_overlay.isVisible():
+                        self._knob_overlay.restart_timeout()
+                    return
+                self._knob_long_press_timer.stop()
+                if self._knob_long_press_consumed:
+                    self._knob_pressed_at = 0.0
+                    self._knob_long_press_consumed = False
+                    return
+                held_ms = round((now - self._knob_pressed_at) * 1000)
+                self._knob_pressed_at = 0.0
+                if held_ms >= 650:
+                    self._close_knob_menu()
+                elif self._knob_overlay.isVisible():
+                    self._activate_knob_selection()
+                else:
+                    self._open_knob_menu()
+                return
         if event.kind == EventKind.SLIDER:
             self._has_activity = True
             value = round(int(event.state) * 100 / 1023)
@@ -3806,6 +4269,55 @@ $result | ConvertTo-Json -Compress
         self._usage_reporter.record_action()
         self._runner.run(action)
 
+    def _knob_actions(self) -> list[tuple[str, Action, QIcon]]:
+        self._profile.ensure_controls(9, 0)
+        return [
+            (
+                identifier,
+                self._profile.keys[identifier],
+                self._action_icon(self._profile.keys[identifier]),
+            )
+            for identifier in sorted(
+                (key for key in self._profile.keys if key.isdigit()),
+                key=int,
+            )
+            if self._profile.keys[identifier].type != "none"
+        ]
+
+    def _open_knob_menu(self) -> None:
+        preferred = self._settings.value("knob/lastSelection", "", type=str)
+        self._knob_overlay.open_menu(self._knob_actions(), preferred)
+        self._device.set_knob_menu_active(True)
+        self._device_preview.set_feedback_active(True)
+
+    def _knob_long_press_reached(self) -> None:
+        """Close immediately while the knob is still held down."""
+        if self._knob_pressed_at <= 0.0:
+            return
+        self._knob_long_press_consumed = True
+        if self._knob_overlay.isVisible():
+            self._close_knob_menu()
+
+    def _close_knob_menu(self) -> None:
+        self._knob_overlay.dismiss()
+        self._device.set_knob_menu_active(False)
+        self._device_preview.set_feedback_active(False)
+
+    def _knob_overlay_dismissed(self) -> None:
+        self._device.set_knob_menu_active(False)
+        self._device_preview.set_feedback_active(False)
+
+    def _activate_knob_selection(self) -> None:
+        selected = self._knob_overlay.current()
+        if selected is None:
+            self._close_knob_menu()
+            return
+        identifier, action = selected
+        self._settings.setValue("knob/lastSelection", identifier)
+        self._device.flash_knob_validation()
+        self._close_knob_menu()
+        self._run_device_action(identifier, "knob", action)
+
     @staticmethod
     def _clear_active(button: QToolButton) -> None:
         button.setProperty("active", False)
@@ -3828,6 +4340,7 @@ $result | ConvertTo-Json -Compress
             self.hide()
             event.ignore()
             return
+        self._knob_overlay.dismiss()
         self._device.stop()
         if self._tray is not None:
             self._tray.hide()

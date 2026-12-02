@@ -55,8 +55,8 @@ app = BUNDLE(
     icon='src/hackman_control_deck/assets/hcd_app_icon.icns',
     bundle_identifier='com.hackman3d.control-deck',
     info_plist={
-        'CFBundleShortVersionString': '1.6.7',
-        'CFBundleVersion': '1.6.7',
+        'CFBundleShortVersionString': '1.6.8',
+        'CFBundleVersion': '1.6.8',
         'LSMinimumSystemVersion': '12.0',
     },
 )

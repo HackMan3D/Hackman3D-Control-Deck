@@ -10,9 +10,9 @@
 [![PayPal](https://img.shields.io/badge/One--time-PayPal-0070BA?style=flat-square&logo=paypal&logoColor=white)](https://paypal.me/Hackman3D)
 
 HackMan3D Control Deck (HCD) is a family of programmable desktop controllers.
-HCD-BASE and HCD Plus use an Arduino Pro Micro; HCD Pro uses an ESP32-S3
-touchscreen. This repository contains the shared Windows/macOS/Linux
-configuration app, the branded interface and the firmware for all three models.
+HCD Base and HCD Plus use an Arduino Pro Micro, HCD Base Slim and Knob Deck use
+an ESP32-C3 Super Mini, and HCD Pro uses an ESP32-S3 touchscreen.
+This repository contains their shared macOS, Windows and Linux app and firmware.
 
 ## Download the app — version 1.6.7
 
@@ -40,8 +40,8 @@ working HackMan3D Control Deck.
    computer from the links above. Apple Silicon virtual machines normally need
    the **ARM64/aarch64** package.
 3. Connect the compatible Arduino Pro Micro to the computer by USB.
-4. Open **Firmware** in the application, select **HCD-BASE** and click
-   **Install firmware**.
+4. Open **Firmware** in the application, choose the **HCD Base** card, select
+   the USB port, and click **Install firmware for HCD Base**.
 5. Wait for the upload and automatic reconnection, then assign actions to the
    keys from the 3D editor.
 
@@ -267,7 +267,7 @@ The application does not collect payments. Support buttons only open the
 external HackMan3D Ko-fi and PayPal pages. The exact feature set will continue to evolve
 after prototype testing and community feedback.
 
-### HCD Plus
+### HCD Plus (beta)
 
 ![HCD Plus development preview](docs/images/HCD_PLUS_Product_Render.png)
 
@@ -281,7 +281,7 @@ and the same two status lights:
 - the same connection LED and action-feedback LED as HCD-BASE;
 - configuration and integrated firmware installation from the HCD application.
 
-### HCD Pro
+### HCD Pro (beta)
 
 ![HCD Pro development preview](docs/images/HCD_PRO_Product_Render.png)
 
@@ -300,6 +300,13 @@ interactive surface:
 
 Support for the current HCD directly contributes to the research and prototypes
 needed to explore these Plus and Pro editions.
+
+### Knob Deck (beta)
+
+Knob Deck uses one clickable rotary encoder to open a desktop carousel, browse
+assigned actions and launch the selected item. It connects over USB and uses
+an ESP32-C3 Super Mini. Its beta firmware is available from the illustrated
+firmware manager, alongside HCD Plus and HCD Pro.
 
 ## Repository layout
 
@@ -389,9 +396,10 @@ listed.
 - The 3D preview mirrors the red connection LED and the white key-feedback
   light in real time.
 
-The firmware manager includes AVRDUDE for Base/Plus and esptool for Pro on
-Windows, macOS and Linux. It can update an identified deck or install the selected
-firmware on compatible new hardware without Arduino IDE.
+The firmware manager includes AVRDUDE for Base/Plus and esptool for Base Slim,
+Pro and Knob Deck. The model cards show what each Deck looks like and which
+electronics it needs before you select the USB port. The same window can also
+update an already identified Deck. Arduino IDE is not required.
 
 ### Interface and personalisation
 

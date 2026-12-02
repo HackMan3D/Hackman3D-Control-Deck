@@ -142,7 +142,9 @@ class Profile:
         if isinstance(raw_keys, dict):
             for key_id, value in raw_keys.items():
                 identifier = str(key_id)
-                valid_key = identifier.isdigit() and 1 <= int(identifier) <= 64
+                # Physical decks have a fixed key count, but the Knob Deck's
+                # carousel is a dynamic action library and can grow freely.
+                valid_key = identifier.isdigit() and int(identifier) >= 1
                 valid_pot = (
                     identifier.startswith("P")
                     and identifier[1:].isdigit()

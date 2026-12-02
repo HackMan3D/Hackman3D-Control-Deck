@@ -10,7 +10,10 @@
 namespace {
 
 constexpr uint32_t CACHE_MAGIC = 0x48434449;
-constexpr uint16_t CACHE_VERSION = 1;
+// Version 3 stores native 84 x 84 RGB565A8 icons. Invalidating the older
+// manifests ensures that no opaque or lower-resolution bitmap can be read
+// using the new size and colour format.
+constexpr uint16_t CACHE_VERSION = 3;
 constexpr char MANIFEST_PATH[] = "/icon_cache.bin";
 
 struct CacheManifest {
